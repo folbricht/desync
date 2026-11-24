@@ -191,15 +191,17 @@ func TestIndexFromFileInvalidChunkSizes(t *testing.T) {
 		"min over avg": {chunkers.DefaultChunkSizeAvg + 1, chunkers.DefaultChunkSizeAvg, chunkers.DefaultChunkSizeMax},
 		"avg over max": {chunkers.DefaultChunkSizeMin, chunkers.DefaultChunkSizeMax + 1, chunkers.DefaultChunkSizeMax},
 	}
-	for name, sizes := range tests {
-		t.Run(name, func(t *testing.T) {
-			settings := chunkers.ChunkingSettings{ChunkerName: name, ChunkerParams: chunkers.ChunkerParams{
-				Min:     sizes[0],
-				Avg:     sizes[1],
-				Max:     sizes[2],
-				Options: ""}}
-			_, _, err := IndexFromFile(context.Background(), f, 4, settings, NewProgressBar(""))
-			require.Error(t, err)
+	for testName, sizes := range tests {
+		t.Run(testName, func(t *testing.T) {
+			for _, chunkerName := range chunkers.RegisteredNames() {
+				settings := chunkers.ChunkingSettings{ChunkerName: chunkerName, ChunkerParams: chunkers.ChunkerParams{
+					Min:     sizes[0],
+					Avg:     sizes[1],
+					Max:     sizes[2],
+					Options: ""}}
+				_, _, err := IndexFromFile(context.Background(), f, 4, settings, NewProgressBar(""))
+				require.Error(t, err)
+			}
 		})
 	}
 }

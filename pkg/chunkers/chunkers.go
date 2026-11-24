@@ -147,6 +147,9 @@ func ValidateChunkingSettings(settings ChunkingSettings) (*ChunkerDesc, error) {
 	if settings.ChunkerParams.Min < uint64(chunkerDesc.WindowSize) {
 		return nil, fmt.Errorf("min chunk size too small, must be over %d", chunkerDesc.WindowSize)
 	}
+	if settings.ChunkerParams.Min == 0 {
+		return nil, errors.New("min chunk size must not be zero")
+	}
 	if settings.ChunkerParams.Options != "" && !chunkerDesc.TakesOptions {
 		return nil, fmt.Errorf("chunker '%s' doesn't take options", chunkerDesc.Name)
 	}

@@ -1,6 +1,7 @@
 package desync
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -264,7 +265,7 @@ loop:
 func splitSegmentsFromCatar(r io.Reader) ([]uint64, error) {
 	// Very simple split: every casync format element as a separate segment.
 	// TODO: Files are our main concern, so form segments around them, attaching "preamble" to the file body?
-	decoder := NewFormatDecoder(r)
+	decoder := NewFormatDecoder(bufio.NewReader(r))
 
 	result := make([]uint64, 0, 1024)
 

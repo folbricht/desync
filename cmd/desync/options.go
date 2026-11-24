@@ -197,11 +197,10 @@ func (o *cmdChunkerOptions) ToChunkingSettings() (result chunkers.ChunkingSettin
 	if o.name != "" {
 		result.ChunkerName = o.name
 	}
-	if o.sizes != "" {
-		result.ChunkerParams.Min, result.ChunkerParams.Avg, result.ChunkerParams.Max, err = parseChunkSizeParam(o.sizes)
-		if err != nil {
-			return
-		}
+
+	result.ChunkerParams.Min, result.ChunkerParams.Avg, result.ChunkerParams.Max, err = parseChunkSizeParam(o.sizes)
+	if err != nil {
+		return
 	}
 
 	if o.options != "" {

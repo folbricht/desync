@@ -257,14 +257,14 @@ func (c *SegmentAwareChunker) fillSegmentSizes() error {
 		if err != nil {
 			return fmt.Errorf("fillSegmentSizes: %w", err)
 		}
-		if !fileBeingChunkedInfo.Mode().IsRegular() {
-			fileBeingChunked = nil
-		}
 	}
 	if fileBeingChunked != nil {
 		startPos, err = fileBeingChunked.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return fmt.Errorf("fillSegmentSizes: %w", err)
+			// unseekable files (e.g. pipes) can't be used w/o external segmentsSource
+			fileBeingChunked = nil
+			startPos = 0
+			// return fmt.Errorf("fillSegmentSizes: %w", err)
 		}
 	}
 

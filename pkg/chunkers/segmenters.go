@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 )
 
@@ -27,13 +28,13 @@ func readSegmensFromCSV(reader io.Reader) ([]uint64, error) {
 			return nil, fmt.Errorf("readSegmensFromCSV: %w", err)
 		}
 
-		intValue, err := strconv.Atoi(strValues[0])
+		size, err := strconv.ParseUint(strValues[0], 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("readSegmensFromCSV: %w", err)
 		}
-		if intValue <= 0 {
+		if size == 0 || size > math.MaxInt64 {
 			return nil, fmt.Errorf("readSegmensFromCSV: invalid segment size '%v'", strValues[0])
 		}
-		result = append(result, uint64(intValue))
+		result = append(result, size)
 	}
 }
