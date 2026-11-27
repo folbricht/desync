@@ -327,7 +327,8 @@ func (c *SegmentAwareChunker) fillSegmentSizes() error {
 		for _, v := range c.segmentSizes {
 			totalSegmentsSize += v
 		}
-		if totalSegmentsSize != uint64(fileBeingChunkedInfo.Size()) {
+		// Stat reports a size of 0 for devices
+		if fileBeingChunkedInfo.Mode().IsRegular() && totalSegmentsSize != uint64(fileBeingChunkedInfo.Size()) {
 			return fmt.Errorf("fillSegmentSizes sanity check: totalSegmentsSize != file size (%v != %v)",
 				totalSegmentsSize, fileBeingChunkedInfo.Size())
 		}
