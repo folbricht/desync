@@ -105,3 +105,39 @@ func TestMtreeFSWriteError(t *testing.T) {
 type failWriter struct{ err error }
 
 func (w failWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// The nanoseconds in a time are padded with zeros. Padded with spaces, the time
+// would be split in two, and not be the same time if they were removed.
+func TestMtreeFSTime(t *testing.T) {
+	for _, test := range []struct {
+		nsec int64
+		want string
+	}{
+		{0, "time=1500000000.000000000"},
+		{1, "time=1500000000.000000001"},
+		{12345678, "time=1500000000.012345678"},
+		{123456789, "time=1500000000.123456789"},
+	} {
+		t.Run(test.want, func(t *testing.T) {
+			var buf bytes.Buffer
+			fs, err := NewMtreeFS(&buf)
+			require.NoError(t, err)
+
+			mtime := time.Unix(1500000000, test.nsec)
+			require.NoError(t, fs.CreateDir(NodeDirectory{Name: "dir", MTime: mtime}))
+			require.NoError(t, fs.CreateFile(NodeFile{Name: "file", Data: strings.NewReader("data"), MTime: mtime}))
+			require.NoError(t, fs.CreateSymlink(NodeSymlink{Name: "link", Target: "file", MTime: mtime}))
+			require.NoError(t, fs.CreateDevice(NodeDevice{Name: "dev", MTime: mtime}))
+
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			require.Len(t, lines, 5) // with the header
+			for _, line := range lines[1:] {
+				fields := strings.Split(line, " ")
+				assert.Contains(t, fields, test.want)
+				for _, f := range fields[1:] {
+					assert.Contains(t, f, "=", "not a keyword and value in %q", line)
+				}
+			}
+		})
+	}
+}
