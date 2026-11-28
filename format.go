@@ -163,7 +163,7 @@ func (d *FormatDecoder) Next() (any, error) {
 	switch hdr.Type {
 	case CaFormatEntry:
 		if hdr.Size != 64 {
-			return nil, InvalidFormat{}
+			return nil, invalidSize(hdr)
 		}
 		e := FormatEntry{FormatHeader: hdr}
 		e.FeatureFlags, err = d.r.ReadUint64()
@@ -197,62 +197,50 @@ func (d *FormatDecoder) Next() (any, error) {
 		return e, nil
 
 	case CaFormatUser:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		name, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatUser{FormatHeader: hdr, Name: string(b)}, nil
+		return FormatUser{FormatHeader: hdr, Name: name}, nil
 
 	case CaFormatGroup:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		name, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatGroup{FormatHeader: hdr, Name: string(b)}, nil
+		return FormatGroup{FormatHeader: hdr, Name: name}, nil
 
 	case CaFormatXAttr:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		nameAndValue, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatXAttr{FormatHeader: hdr, NameAndValue: string(b)}, nil
+		return FormatXAttr{FormatHeader: hdr, NameAndValue: nameAndValue}, nil
 
 	case CaFormatSELinux:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		label, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatSELinux{FormatHeader: hdr, Label: string(b)}, nil
+		return FormatSELinux{FormatHeader: hdr, Label: label}, nil
 
 	case CaFormatFilename:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		name, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatFilename{FormatHeader: hdr, Name: string(b)}, nil
+		return FormatFilename{FormatHeader: hdr, Name: name}, nil
 
 	case CaFormatSymlink:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		target, err := d.readString(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		return FormatSymlink{FormatHeader: hdr, Target: string(b)}, nil
+		return FormatSymlink{FormatHeader: hdr, Target: target}, nil
 
 	case CaFormatDevice:
 		if hdr.Size != 32 {
-			return nil, InvalidFormat{}
+			return nil, invalidSize(hdr)
 		}
 		e := FormatDevice{FormatHeader: hdr}
 		e.Major, err = d.r.ReadUint64()
@@ -266,6 +254,9 @@ func (d *FormatDecoder) Next() (any, error) {
 		return e, nil
 
 	case CaFormatPayload:
+		if hdr.Size < 16 || hdr.Size-16 > math.MaxInt64 {
+			return nil, invalidSize(hdr)
+		}
 		size := hdr.Size - 16
 		r := io.LimitReader(d.r, int64(size))
 		// Record the reader to be read fully on the next iteration if the caller
@@ -274,13 +265,16 @@ func (d *FormatDecoder) Next() (any, error) {
 		return FormatPayload{FormatHeader: hdr, Data: r}, nil
 
 	case CaFormatFCaps:
-		b := make([]byte, hdr.Size-16)
-		if _, err = io.ReadFull(d.r, b); err != nil {
+		b, err := d.readRest(hdr, 16)
+		if err != nil {
 			return nil, err
 		}
 		return FormatFCaps{FormatHeader: hdr, Data: b}, nil
 
 	case CaFormatACLUser:
+		if hdr.Size < 32 {
+			return nil, invalidSize(hdr)
+		}
 		e := FormatACLUser{FormatHeader: hdr}
 		e.UID, err = d.r.ReadUint64()
 		if err != nil {
@@ -290,16 +284,19 @@ func (d *FormatDecoder) Next() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		b := make([]byte, hdr.Size-32)
-		if _, err = io.ReadFull(d.r, b); err != nil {
-			return nil, err
+		// The name is optional, without it there's no 0 byte either
+		if hdr.Size > 32 {
+			e.Name, err = d.readString(hdr, 32)
+			if err != nil {
+				return nil, err
+			}
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		e.Name = string(b)
 		return e, nil
 
 	case CaFormatACLGroup:
+		if hdr.Size < 32 {
+			return nil, invalidSize(hdr)
+		}
 		e := FormatACLGroup{FormatHeader: hdr}
 		e.GID, err = d.r.ReadUint64()
 		if err != nil {
@@ -309,16 +306,19 @@ func (d *FormatDecoder) Next() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		b := make([]byte, hdr.Size-32)
-		if _, err = io.ReadFull(d.r, b); err != nil {
-			return nil, err
+		// The name is optional, without it there's no 0 byte either
+		if hdr.Size > 32 {
+			e.Name, err = d.readString(hdr, 32)
+			if err != nil {
+				return nil, err
+			}
 		}
-		// Strip off the 0 byte
-		b = b[:len(b)-1]
-		e.Name = string(b)
 		return e, nil
 
 	case CaFormatACLGroupObj:
+		if hdr.Size != 24 {
+			return nil, invalidSize(hdr)
+		}
 		e := FormatACLGroupObj{FormatHeader: hdr}
 		e.Permissions, err = d.r.ReadUint64()
 		if err != nil {
@@ -327,6 +327,9 @@ func (d *FormatDecoder) Next() (any, error) {
 		return e, nil
 
 	case CaFormatACLDefault:
+		if hdr.Size != 48 {
+			return nil, invalidSize(hdr)
+		}
 		e := FormatACLDefault{FormatHeader: hdr}
 		e.UserObjPermissions, err = d.r.ReadUint64()
 		if err != nil {
@@ -347,30 +350,39 @@ func (d *FormatDecoder) Next() (any, error) {
 		return e, nil
 
 	case CaFormatGoodbye:
-		n := (hdr.Size - 16) / 24
-		items := make([]FormatGoodbyeItem, n)
-		e := FormatGoodbye{FormatHeader: hdr, Items: items}
-		for i := range n {
-			items[i].Offset, err = d.r.ReadUint64()
+		// At least one item, the tail marker
+		if hdr.Size < 16+24 || (hdr.Size-16)%24 != 0 {
+			return nil, invalidSize(hdr)
+		}
+		e := FormatGoodbye{FormatHeader: hdr}
+		// Don't allocate memory for the items up front, the size could be
+		// anything in a corrupt archive.
+		for range (hdr.Size - 16) / 24 {
+			var item FormatGoodbyeItem
+			item.Offset, err = d.r.ReadUint64()
 			if err != nil {
 				return nil, err
 			}
-			items[i].Size, err = d.r.ReadUint64()
+			item.Size, err = d.r.ReadUint64()
 			if err != nil {
 				return nil, err
 			}
-			items[i].Hash, err = d.r.ReadUint64()
+			item.Hash, err = d.r.ReadUint64()
 			if err != nil {
 				return nil, err
 			}
+			e.Items = append(e.Items, item)
 		}
 		// Ensure we have the tail marker in the last item
-		if len(items) < 1 || items[len(items)-1].Hash != CaFormatGoodbyeTailMarker {
+		if e.Items[len(e.Items)-1].Hash != CaFormatGoodbyeTailMarker {
 			return nil, InvalidFormat{"tail marker not found"}
 		}
 		return e, nil
 
 	case CaFormatIndex:
+		if hdr.Size != 48 {
+			return nil, invalidSize(hdr)
+		}
 		e := FormatIndex{FormatHeader: hdr}
 		e.FeatureFlags, err = d.r.ReadUint64()
 		if err != nil {
@@ -440,6 +452,33 @@ func (d *FormatDecoder) Next() (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported header type %x", hdr.Type)
 	}
+}
+
+// readRest returns what is left of an element after the first n bytes of it,
+// including the header, have been read.
+func (d *FormatDecoder) readRest(hdr FormatHeader, n uint64) ([]byte, error) {
+	if hdr.Size < n {
+		return nil, invalidSize(hdr)
+	}
+	return d.r.ReadN(hdr.Size - n)
+}
+
+// readString returns what is left of an element after the first n bytes of it
+// as a string, with the 0 byte at the end of it removed.
+func (d *FormatDecoder) readString(hdr FormatHeader, n uint64) (string, error) {
+	b, err := d.readRest(hdr, n)
+	if err != nil {
+		return "", err
+	}
+	if len(b) == 0 {
+		return "", invalidSize(hdr)
+	}
+	return string(b[:len(b)-1]), nil
+}
+
+// invalidSize is the error for an element with a size it can't have.
+func invalidSize(hdr FormatHeader) error {
+	return InvalidFormat{fmt.Sprintf("invalid size %d of element %x", hdr.Size, hdr.Type)}
 }
 
 // FormatEncoder takes casync format elements and encodes them into a stream.
