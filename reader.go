@@ -3,6 +3,7 @@ package desync
 import (
 	"encoding/binary"
 	"io"
+	"math"
 )
 
 type reader struct {
@@ -19,12 +20,26 @@ func (r reader) ReadUint64() (uint64, error) {
 	return binary.LittleEndian.Uint64(b), nil
 }
 
+// readNPrealloc is the most memory ReadN allocates before reading any data.
+const readNPrealloc = 1 << 20
+
 // ReadN returns the next n bytes from the reader or an error if there are not
-// enough left
+// enough left. n can be a value from the input, so the memory for a large n is
+// only allocated as the data to go in it is read.
 func (r reader) ReadN(n uint64) ([]byte, error) {
-	b := make([]byte, n)
-	if _, err := io.ReadFull(r, b); err != nil {
+	if n <= readNPrealloc {
+		b := make([]byte, n)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r, int64(min(n, math.MaxInt64))))
+	if err != nil {
 		return nil, err
+	}
+	if uint64(len(b)) < n {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return b, nil
 }
