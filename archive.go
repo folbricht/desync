@@ -110,8 +110,27 @@ func confined(p string) bool {
 // Next returns a node from an archive, or nil if the end is reached. If NodeFile
 // is returned, the caller should read the file body before calling Next() again
 // as that invalidates the reader. Returns io.ErrUnexpectedEOF if the input ends
-// before the archive does.
+// before the archive does. FIFOs and sockets are not supported, they are skipped
+// with a warning.
 func (a *ArchiveDecoder) Next() (any, error) {
+	for {
+		node, err := a.next()
+		if n, ok := node.(nodeUnsupported); ok {
+			fmt.Fprintf(os.Stderr, "skipping %q : unsupported node type\n", n.name)
+			continue
+		}
+		return node, err
+	}
+}
+
+// nodeUnsupported is something in an archive that can be decoded, but not
+// extracted.
+type nodeUnsupported struct {
+	name string
+}
+
+// next returns the next node, or nodeUnsupported.
+func (a *ArchiveDecoder) next() (any, error) {
 	var (
 		entry   *FormatEntry
 		payload *FormatPayload
@@ -199,9 +218,9 @@ loop:
 			if a.depth > 0 {
 				return nil, io.ErrUnexpectedEOF
 			}
-			// An archive of just a symlink or device ends without anything
-			// that marks the end.
-			if symlink != nil || device != nil {
+			// An archive of just one of these ends without anything that
+			// marks the end.
+			if symlink != nil || device != nil || (entry != nil && entry.Mode&(os.ModeNamedPipe|os.ModeSocket) != 0) {
 				break loop
 			}
 			if entry != nil || !a.started {
@@ -216,15 +235,20 @@ loop:
 
 	a.started = true
 
-	// If it doesn't have a payload or is a device/symlink, it must be a directory
+	// If it doesn't have a payload or is a device/symlink, it must be a directory,
+	// or one of the types that consist of nothing but an entry.
 	if payload == nil && device == nil && symlink == nil {
+		if entry.Mode&(os.ModeNamedPipe|os.ModeSocket) != 0 {
+			return nodeUnsupported{path.Join(a.dir, name)}, nil
+		}
+		if !entry.Mode.IsDir() {
+			return nil, InvalidFormat{Msg: fmt.Sprintf("entry %q has no content", path.Join(a.dir, name))}
+		}
 		a.dir = path.Join(a.dir, name)
 		if !confined(a.dir) {
 			return nil, InvalidFormat{Msg: fmt.Sprintf("entry %q escapes the archive root", a.dir)}
 		}
-		if entry.Mode.IsDir() {
-			a.depth++
-		}
+		a.depth++
 		return NodeDirectory{
 			Name:   a.dir,
 			UID:    entry.UID,
