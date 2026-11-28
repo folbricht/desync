@@ -85,14 +85,16 @@ func TestArchiveDecoderUnsupportedNodes(t *testing.T) {
 			require.Equal(t, []string{"./", "b-file", "c-dir/", "c-dir/file", "d-dir/", "g-file"}, names)
 
 			// They don't hide an archive that is cut short
-			for i := range b {
-				_, err := readArchive(bytes.NewReader(b[:i]))
-				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "cut after %d of %d bytes", i, len(b))
+			short := encodeArchive(t, dir, FormatFilename{Name: "a"}, mode, FormatGoodbye{})
+			for i := range short {
+				_, err := readArchive(bytes.NewReader(short[:i]))
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "cut after %d of %d bytes", i, len(short))
 			}
 
 			// Extracted, nothing is in the place of those left out
 			target := t.TempDir()
 			fs := NewLocalFS(target, LocalFSOptions{NoSameOwner: true})
+			defer fs.Close()
 			require.NoError(t, UnTar(context.Background(), bytes.NewReader(b), fs))
 			for _, name := range []string{"b-file", "c-dir/file", "g-file"} {
 				content, err := os.ReadFile(filepath.Join(target, name))
