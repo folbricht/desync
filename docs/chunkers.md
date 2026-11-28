@@ -13,7 +13,7 @@ lists the available algorithms with their help texts.
 | `buzhash` | yes | Default. The rolling hash casync uses. |
 | `fastcdc` | no | Gear hash with chunk size normalization: a stricter boundary condition below the average size and a looser one above it. |
 | `fastcdc4stadia` | no | FastCDC variant from Google's [cdc-file-transfer](https://github.com/google/cdc-file-transfer). Uses a single threshold and falls back to the best candidate seen, which gives a flatter chunk size distribution. |
-| `segmentaware` | no | Places boundaries on the boundaries of segments in the input, such as the elements of a catar archive. See [Segment-aware chunking](#segment-aware-chunking). |
+| `segmentaware` | no | Experimental. Places boundaries on the boundaries of segments in the input, such as the elements of a catar archive. See [Segment-aware chunking](#segment-aware-chunking). |
 
 ## Choosing a chunker
 
@@ -54,6 +54,8 @@ Reading an index doesn't depend on how it was chunked. `extract`, `cat`, `mount-
 The min size has to be at least the window size of the rolling hash: 48 bytes for `buzhash` and 64 bytes for `fastcdc` and `fastcdc4stadia`. `segmentaware` uses the window size of its subchunker.
 
 ## Segment-aware chunking
+
+**This chunker is experimental.** Where it places chunk boundaries may change between releases of desync, in particular for catar archives. Existing chunks and indexes remain usable, but data chunked before such a change may share few chunks with data chunked after it. Use the same release for all versions that are meant to share chunks.
 
 Content-defined chunking knows nothing about what the bytes mean. A chunk can start in the middle of one file in an archive and end in the middle of the next, so a change to one file also changes the chunks around it. `segmentaware` takes a list of segments describing the input, such as the elements of a catar archive, and places chunk boundaries on segment boundaries.
 
