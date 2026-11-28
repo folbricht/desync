@@ -10,7 +10,8 @@ import (
 )
 
 // ChopFile split a file according to a list of chunks obtained from an Index
-// and stores them in the provided store
+// and stores them in the provided store. Returns Interrupted if the context is
+// cancelled before all chunks have been looked at.
 func ChopFile(ctx context.Context, name string, chunks []IndexChunk, ws WriteStore, n int, pb ProgressBar) error {
 	in := make(chan IndexChunk)
 	g, ctx := errgroup.WithContext(ctx)
@@ -24,13 +25,12 @@ func ChopFile(ctx context.Context, name string, chunks []IndexChunk, ws WriteSto
 
 	// Start the workers, each having its own filehandle to read concurrently
 	for range n {
-		f, err := os.Open(name)
-		if err != nil {
-			return fmt.Errorf("unable to open file %s, %s", name, err)
-		}
-		defer f.Close()
-
 		g.Go(func() error {
+			f, err := os.Open(name)
+			if err != nil {
+				return fmt.Errorf("unable to open file %s, %s", name, err)
+			}
+			defer f.Close()
 			for c := range in {
 				// Update progress bar if any
 				pb.Increment()
@@ -49,18 +49,25 @@ func ChopFile(ctx context.Context, name string, chunks []IndexChunk, ws WriteSto
 	}
 
 	// Feed the workers, stop if there are any errors
+	var stopped bool
 loop:
 	for _, c := range chunks {
 		select {
 		case <-ctx.Done():
+			stopped = true
 			break loop
 		case in <- c:
 		}
 	}
-
 	close(in)
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if stopped { // without any of the workers failing
+		return Interrupted{}
+	}
+	return nil
 }
 
 // Helper function to read chunk contents from file

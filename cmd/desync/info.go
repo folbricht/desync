@@ -108,7 +108,7 @@ func runInfo(ctx context.Context, opt infoOptions, args []string) error {
 			dedupedSeeds[chunk.ID] = struct{}{}
 			select {
 			case <-ctx.Done():
-				return nil
+				return desync.Interrupted{}
 			default:
 			}
 		}
@@ -140,7 +140,7 @@ func runInfo(ctx context.Context, opt infoOptions, args []string) error {
 	for _, chunk := range c.Chunks {
 		select {
 		case <-ctx.Done():
-			return nil
+			return desync.Interrupted{}
 		default:
 		}
 
