@@ -9,7 +9,8 @@ import (
 )
 
 // VerifyIndex re-calculates the checksums of a blob comparing it to a given index.
-// Fails if the index does not match the blob.
+// Fails if the index does not match the blob. Returns Interrupted if the context
+// is cancelled before all of the blob has been looked at.
 func VerifyIndex(ctx context.Context, name string, idx Index, n int, pb ProgressBar) error {
 	in := make(chan []IndexChunk)
 	g, ctx := errgroup.WithContext(ctx)
@@ -29,12 +30,12 @@ func VerifyIndex(ctx context.Context, name string, idx Index, n int, pb Progress
 
 	// Start the workers, each having its own filehandle to read concurrently
 	for range n {
-		f, err := os.Open(name)
-		if err != nil {
-			return fmt.Errorf("unable to open file %s, %s", name, err)
-		}
-		defer f.Close()
 		g.Go(func() error {
+			f, err := os.Open(name)
+			if err != nil {
+				return fmt.Errorf("unable to open file %s, %s", name, err)
+			}
+			defer f.Close()
 			for c := range in {
 				// Reuse the fileSeedSegment structure, this is really just a seed segment after all
 				segment := newFileSeedSegment(name, c, false)
@@ -60,6 +61,7 @@ func VerifyIndex(ctx context.Context, name string, idx Index, n int, pb Progress
 	batch := chunksNum / (n * 10)
 
 	// Feed the workers, stop if there are any errors
+	var stopped bool
 loop:
 	for i := 0; i < chunksNum; i = i + batch + 1 {
 		last := i + batch
@@ -69,11 +71,18 @@ loop:
 		}
 		select {
 		case <-ctx.Done():
+			stopped = true
 			break loop
 		case in <- idx.Chunks[i : last+1]:
 		}
 	}
 	close(in)
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if stopped { // without any of the workers failing
+		return Interrupted{}
+	}
+	return nil
 }
