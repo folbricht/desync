@@ -146,6 +146,9 @@ func (i *Index) Length() int64 {
 // ChunkStream splits up a blob into chunks using the provided chunker (single stream),
 // populates a store with the chunks and returns an index. Hashing and compression
 // is performed in n goroutines while the hashing algorithm is performed serially.
+// Nothing is written to the store anymore once this returns, with or without an
+// error. Returns Interrupted if the context is cancelled before all chunks have
+// been read.
 func ChunkStream(ctx context.Context, c chunkers.Chunker, ws WriteStore, n int) (Index, error) {
 	type chunkJob struct {
 		num   int
@@ -158,7 +161,7 @@ func ChunkStream(ctx context.Context, c chunkers.Chunker, ws WriteStore, n int) 
 		results = make(map[int]IndexChunk)
 	)
 
-	g, ctx := errgroup.WithContext(ctx)
+	g, gctx := errgroup.WithContext(ctx)
 	s := NewChunkStorage(ws)
 
 	// All the chunks are processed in parallel, but we need to preserve the
@@ -193,12 +196,16 @@ func ChunkStream(ctx context.Context, c chunkers.Chunker, ws WriteStore, n int) 
 	// Feed the workers, stop if there are any errors. To keep the index list in
 	// order, we calculate the checksum here before handing	them over to the
 	// workers for compression and storage. That could probably be optimized further
-	var num int // chunk #, so we can re-assemble the index in the right order later
+	var (
+		num     int   // chunk #, so we can re-assemble the index in the right order later
+		feedErr error // why there are chunks missing, unless it's because a worker failed
+	)
 loop:
 	for {
 		start, b, err := c.Next()
 		if err != nil {
-			return Index{}, err
+			feedErr = err
+			break
 		}
 		if len(b) == 0 {
 			break
@@ -212,7 +219,10 @@ loop:
 
 		// Send it off for compression and storage
 		select {
-		case <-ctx.Done():
+		case <-gctx.Done():
+			if ctx.Err() != nil {
+				feedErr = Interrupted{}
+			}
 			break loop
 		case in <- chunkJob{num: num, start: start, b: b}:
 		}
@@ -220,7 +230,13 @@ loop:
 	}
 	close(in)
 
-	if err := g.Wait(); err != nil {
+	// Wait for the workers even if there are chunks missing. Whoever called this
+	// could close the store next.
+	err := g.Wait()
+	if feedErr != nil {
+		return Index{}, feedErr
+	}
+	if err != nil {
 		return Index{}, err
 	}
 
