@@ -66,6 +66,10 @@ type ArchiveDecoder struct {
 	d    FormatDecoder
 	dir  string
 	last any
+
+	// To tell the end of the archive from one that's been cut short
+	depth   int  // number of directories that haven't ended
+	started bool // true once there was a node
 }
 
 // NewArchiveDecoder initializes a decoder for a catar archive.
@@ -105,7 +109,8 @@ func confined(p string) bool {
 
 // Next returns a node from an archive, or nil if the end is reached. If NodeFile
 // is returned, the caller should read the file body before calling Next() again
-// as that invalidates the reader.
+// as that invalidates the reader. Returns io.ErrUnexpectedEOF if the input ends
+// before the archive does.
 func (a *ArchiveDecoder) Next() (any, error) {
 	var (
 		entry   *FormatEntry
@@ -189,7 +194,19 @@ loop:
 			// (built with path.Join below) and have to stay that way on
 			// Windows too, where filepath.Dir would rewrite the separators.
 			a.dir = path.Dir(a.dir)
+			a.depth = max(0, a.depth-1)
 		case nil:
+			if a.depth > 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			// An archive of just a symlink or device ends without anything
+			// that marks the end.
+			if symlink != nil || device != nil {
+				break loop
+			}
+			if entry != nil || !a.started {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return nil, nil
 
 		default:
@@ -197,11 +214,16 @@ loop:
 		}
 	}
 
+	a.started = true
+
 	// If it doesn't have a payload or is a device/symlink, it must be a directory
 	if payload == nil && device == nil && symlink == nil {
 		a.dir = path.Join(a.dir, name)
 		if !confined(a.dir) {
 			return nil, InvalidFormat{Msg: fmt.Sprintf("entry %q escapes the archive root", a.dir)}
+		}
+		if entry.Mode.IsDir() {
+			a.depth++
 		}
 		return NodeDirectory{
 			Name:   a.dir,
