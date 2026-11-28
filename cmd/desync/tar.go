@@ -156,26 +156,21 @@ func runTar(ctx context.Context, opt tarOptions, args []string) error {
 		return err
 	}
 
-	// Run the tar bit in a goroutine, writing to the pipe
-	var tarErr error
+	// Run the tar bit in a goroutine, writing to the pipe. If it fails, the
+	// error is what's read from the other end.
 	go func() {
-		tarErr = desync.Tar(ctx, w, fs)
-		w.CloseWithError(tarErr)
+		w.CloseWithError(desync.Tar(ctx, w, fs))
 	}()
 
 	// Read from the pipe, split the stream and store the chunks. This should
 	// complete when Tar is done and closes the pipe writer
 	index, err := desync.ChunkStream(ctx, c, s, workers)
 	if err != nil {
+		r.CloseWithError(err) // Stop tar, nothing is reading from it anymore
 		return err
 	}
 
 	index.Index.FeatureFlags |= desync.TarFeatureFlags
-
-	// See if Tar encountered an error along the way
-	if tarErr != nil {
-		return tarErr
-	}
 
 	// Write the index
 	return storeCaibxFile(index, output, opt.cmdStoreOptions)
