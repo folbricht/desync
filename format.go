@@ -130,7 +130,8 @@ type FormatTableItem struct {
 }
 
 // FormatDecoder is used to parse and break up a stream of casync format elements
-// found in archives or index files.
+// found in archives or index files. Input that ends in the middle of an element
+// fails with io.ErrUnexpectedEOF, for the content of a file when that is read.
 type FormatDecoder struct {
 	r       reader
 	advance io.Reader
@@ -160,6 +161,15 @@ func (d *FormatDecoder) Next() (any, error) {
 		}
 		return nil, err
 	}
+	v, err := d.decode(hdr)
+	if err == io.EOF { // The input ended, but the element didn't
+		err = io.ErrUnexpectedEOF
+	}
+	return v, err
+}
+
+// decode reads the rest of an element after the header.
+func (d *FormatDecoder) decode(hdr FormatHeader) (v any, err error) {
 	switch hdr.Type {
 	case CaFormatEntry:
 		if hdr.Size != 64 {
@@ -258,7 +268,7 @@ func (d *FormatDecoder) Next() (any, error) {
 			return nil, invalidSize(hdr)
 		}
 		size := hdr.Size - 16
-		r := io.LimitReader(d.r, int64(size))
+		r := io.LimitReader(noEOFReader{d.r}, int64(size))
 		// Record the reader to be read fully on the next iteration if the caller
 		// didn't do it
 		d.advance = r

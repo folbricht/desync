@@ -182,8 +182,9 @@ func FuzzArchiveDecoder(f *testing.F) {
 				name = n.Name
 			case NodeFile:
 				name = n.Name
-				_, err := io.Copy(io.Discard, n.Data)
-				require.NoError(t, err)
+				if _, err := io.Copy(io.Discard, n.Data); err != nil {
+					return // cut short
+				}
 			case NodeSymlink:
 				name = n.Name
 			case NodeDevice:

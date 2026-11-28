@@ -139,14 +139,27 @@ func UnTarIndex(ctx context.Context, fs FilesystemWriter, index Index, s Store, 
 			select {
 			case data := <-assemble:
 				if data == nil {
+					// The feeder stops early when interrupted
+					if ctx.Err() != nil {
+						_ = w.CloseWithError(Interrupted{})
+					}
 					break loop
 				}
 				pb.Increment()
-				b := <-data
+				b, ok := <-data
+				if !ok {
+					// The worker failed to get the chunk and is about to
+					// return the reason. Wait for that, rather than have
+					// untar fail first because of the missing data.
+					<-ctx.Done()
+					_ = w.CloseWithError(Interrupted{})
+					break loop
+				}
 				if _, err := io.Copy(w, bytes.NewReader(b)); err != nil {
 					return err
 				}
 			case <-ctx.Done():
+				_ = w.CloseWithError(Interrupted{})
 				break loop
 			}
 		}
