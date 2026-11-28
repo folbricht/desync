@@ -43,19 +43,6 @@ jobs:
       - run: go test ./...
       - run: go build -o cmd/desync/ ./cmd/desync
 
-      # Fast signal for the BSD builds. The VM jobs below run the actual
-      # tests, but they have to boot a VM first, so a broken build is
-      # reported here within seconds instead of minutes. Covers every BSD
-      # release artifact target; dragonfly is amd64-only in Go.
-      - name: Cross-compile BSDs
-        if: runner.os == 'Linux'
-        run: |
-          for target in freebsd/amd64 freebsd/arm64 netbsd/amd64 netbsd/arm64 \
-                        openbsd/amd64 openbsd/arm64 dragonfly/amd64; do
-            echo "==> $target"
-            GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/desync
-          done
-
       - name: Race detector
         if: runner.os == 'Linux'
         run: go test -race ./...
@@ -66,6 +53,50 @@ jobs:
           go vet ./...
           test -z "$(gofmt -l .)" || { echo "Files need gofmt:"; gofmt -l .; exit 1; }
           go mod tidy -diff
+
+  # Builds every release artifact target other than linux/amd64, which the job
+  # above builds natively. Keep in sync with .goreleaser.yml. For the BSDs it's
+  # also a fast signal: the VM jobs below run the actual tests, but they have to
+  # boot a VM first. One job per OS since each target takes close to a minute.
+  cross-compile:
+    name: Cross-compile for ${{ matrix.goos }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            targets: arm64 arm/6 arm/7 riscv64
+          - goos: darwin
+            targets: amd64 arm64
+          - goos: windows
+            targets: amd64 arm64
+          - goos: freebsd
+            targets: amd64 arm64
+          - goos: netbsd
+            targets: amd64 arm64
+          - goos: openbsd
+            targets: amd64 arm64
+          # amd64-only in Go
+          - goos: dragonfly
+            targets: amd64
+
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: |
+          for target in ${{ matrix.targets }}; do
+            echo "==> $GOOS/$target"
+            IFS=/ read -r goarch goarm <<< "$target"
+            GOARCH=$goarch GOARM=$goarm go build -o /dev/null ./cmd/desync
+          done
 
   # Separate from the build matrix so lint failures and test failures are
   # reported side by side rather than one hiding the other.
