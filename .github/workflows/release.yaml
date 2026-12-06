@@ -17,9 +17,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      # Not go-version-file: go.mod sets the minimum Go version for users of the
+      # library, and taking it from there would build the release binaries
+      # without any of the security fixes in later patch releases.
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: stable
 
       - uses: goreleaser/goreleaser-action@v7
         with:
