@@ -58,16 +58,33 @@ func NewTarWriter(w io.Writer) TarWriter {
 	return TarWriter{gnutar.NewWriter(w), gnutar.FormatGNU}
 }
 
+// formatFor returns the format of the header for an entry with the given
+// xattrs. The GNU format doesn't support them, those entries use PAX headers
+// which can be mixed with others in the same archive.
+func (fs TarWriter) formatFor(x Xattrs) gnutar.Format {
+	if len(x) > 0 {
+		return gnutar.FormatPAX
+	}
+	return fs.format
+}
+
+// tarMode returns the permission, setuid, setgid and sticky bits as used in tar
+// headers. Other bits of os.FileMode have no meaning there and don't fit into
+// the mode field of PAX headers.
+func tarMode(mode os.FileMode) int64 {
+	return int64(FilemodeToStatMode(mode) & 07777)
+}
+
 func (fs TarWriter) CreateDir(n NodeDirectory) error {
 	hdr := &gnutar.Header{
 		Typeflag:   gnutar.TypeDir,
 		Name:       n.Name,
 		Uid:        n.UID,
 		Gid:        n.GID,
-		Mode:       int64(n.Mode),
+		Mode:       tarMode(n.Mode),
 		ModTime:    n.MTime,
 		PAXRecords: xattrsToPAXRecords(n.Xattrs),
-		Format:     fs.format,
+		Format:     fs.formatFor(n.Xattrs),
 	}
 	return fs.w.WriteHeader(hdr)
 }
@@ -78,11 +95,11 @@ func (fs TarWriter) CreateFile(n NodeFile) error {
 		Name:       n.Name,
 		Uid:        n.UID,
 		Gid:        n.GID,
-		Mode:       int64(n.Mode),
+		Mode:       tarMode(n.Mode),
 		ModTime:    n.MTime,
 		Size:       int64(n.Size),
 		PAXRecords: xattrsToPAXRecords(n.Xattrs),
-		Format:     fs.format,
+		Format:     fs.formatFor(n.Xattrs),
 	}
 	if err := fs.w.WriteHeader(hdr); err != nil {
 		return err
@@ -98,10 +115,10 @@ func (fs TarWriter) CreateSymlink(n NodeSymlink) error {
 		Name:       n.Name,
 		Uid:        n.UID,
 		Gid:        n.GID,
-		Mode:       int64(n.Mode),
+		Mode:       tarMode(n.Mode),
 		ModTime:    n.MTime,
 		PAXRecords: xattrsToPAXRecords(n.Xattrs),
-		Format:     fs.format,
+		Format:     fs.formatFor(n.Xattrs),
 	}
 	return fs.w.WriteHeader(hdr)
 }
@@ -120,11 +137,12 @@ func (fs TarWriter) CreateDevice(n NodeDevice) error {
 		Name:       n.Name,
 		Uid:        n.UID,
 		Gid:        n.GID,
-		Mode:       int64(n.Mode),
+		Mode:       tarMode(n.Mode),
 		ModTime:    n.MTime,
 		PAXRecords: xattrsToPAXRecords(n.Xattrs),
 		Devmajor:   int64(n.Major),
 		Devminor:   int64(n.Minor),
+		Format:     fs.formatFor(n.Xattrs),
 	}
 	return fs.w.WriteHeader(hdr)
 }
