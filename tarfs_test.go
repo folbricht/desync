@@ -41,6 +41,55 @@ func TestGnuTarWrite(t *testing.T) {
 	}
 }
 
+// Device types have to survive the conversion from tar to catar, and from that
+// to tar or mtree.
+func TestUnTarDeviceType(t *testing.T) {
+	// Make a catar with one device of each type
+	var in bytes.Buffer
+	tw := gnutar.NewWriter(&in)
+	for _, hdr := range []*gnutar.Header{
+		{Name: "block", Typeflag: gnutar.TypeBlock, Mode: 0644, Devmajor: 8, Devminor: 1},
+		{Name: "char", Typeflag: gnutar.TypeChar, Mode: 0644, Devmajor: 1, Devminor: 3},
+	} {
+		require.NoError(t, tw.WriteHeader(hdr))
+	}
+	require.NoError(t, tw.Close())
+	var catar bytes.Buffer
+	require.NoError(t, Tar(context.Background(), &catar, NewTarReader(&in, TarReaderOptions{AddRoot: true})))
+
+	t.Run("gnu-tar", func(t *testing.T) {
+		var out bytes.Buffer
+		w := NewTarWriter(&out)
+		require.NoError(t, UnTar(context.Background(), bytes.NewReader(catar.Bytes()), w))
+		require.NoError(t, w.Close())
+
+		types := make(map[string]byte)
+		r := gnutar.NewReader(&out)
+		for {
+			h, err := r.Next()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			types[h.Name] = h.Typeflag
+		}
+		require.Equal(t, map[string]byte{
+			".":     gnutar.TypeDir,
+			"block": gnutar.TypeBlock,
+			"char":  gnutar.TypeChar,
+		}, types)
+	})
+
+	t.Run("mtree", func(t *testing.T) {
+		var out bytes.Buffer
+		fs, err := NewMtreeFS(&out)
+		require.NoError(t, err)
+		require.NoError(t, UnTar(context.Background(), bytes.NewReader(catar.Bytes()), fs))
+		require.Contains(t, out.String(), "\nblock type=block ")
+		require.Contains(t, out.String(), "\nchar type=char ")
+	})
+}
+
 func TestTarXattrHelpers(t *testing.T) {
 	// Empty/nil input must yield a nil map so the header stays in its
 	// original (non-PAX) format.
