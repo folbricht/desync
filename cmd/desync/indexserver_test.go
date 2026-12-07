@@ -163,6 +163,45 @@ func startIndexServer(t *testing.T, args ...string) (string, context.CancelFunc)
 	return addr, cancel
 }
 
+// The options to secure a server have to be passed on to it.
+func TestServerAuthorization(t *testing.T) {
+	const auth = "Bearer secret"
+	status := func(t *testing.T, method, url, auth string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, url, strings.NewReader("some data"))
+		require.NoError(t, err)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return resp.StatusCode
+	}
+
+	t.Run("chunk-server", func(t *testing.T) {
+		store := t.TempDir()
+		addr, cancel := startChunkServer(t, "-s", store, "-w", "-u", "--skip-verify-write=false", "--authorization", auth)
+		defer cancel()
+		chunk := "http://" + addr + "/0000/" + strings.Repeat("0", 64)
+		require.Equal(t, http.StatusUnauthorized, status(t, http.MethodGet, chunk, ""))
+		require.Equal(t, http.StatusNotFound, status(t, http.MethodGet, chunk, auth))
+
+		// Doesn't match the chunk ID
+		require.Equal(t, http.StatusUnauthorized, status(t, http.MethodPut, chunk, ""))
+		require.Equal(t, http.StatusBadRequest, status(t, http.MethodPut, chunk, auth))
+	})
+
+	t.Run("index-server", func(t *testing.T) {
+		t.Setenv("DESYNC_HTTP_AUTH", auth)
+		addr, cancel := startIndexServer(t, "-s", "testdata")
+		defer cancel()
+		index := "http://" + addr + "/blob1.caibx"
+		require.Equal(t, http.StatusUnauthorized, status(t, http.MethodGet, index, ""))
+		require.Equal(t, http.StatusOK, status(t, http.MethodGet, index, auth))
+	})
+}
+
 // A server that fails to start has to report that. Without it, a service that
 // never came up looks like a clean shutdown to whatever supervises it.
 func TestServerStartFailure(t *testing.T) {
