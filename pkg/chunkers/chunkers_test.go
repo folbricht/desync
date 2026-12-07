@@ -2,11 +2,14 @@ package chunkers
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math/rand"
 	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,6 +181,43 @@ func TestChunkersContiguous(t *testing.T) {
 			require.Equal(t, data, out)
 		})
 	}
+}
+
+// Chunk boundaries can't change. Data that's split up differently has other
+// chunks than the ones in existing stores, none of which would be used again.
+// The small chunk sizes make for enough chunks to depend on every part of the
+// algorithm, including all values in the hash tables.
+func TestChunkerBoundaries(t *testing.T) {
+	expected := map[string]struct {
+		chunks int
+		hash   string // SHA256 of the chunk sizes, one per line
+	}{
+		"buzhash":        {1014, "83ecb41fb8cdc1a8b0a3353cb7ac44018a9d088298330909152880531f39f8fa"},
+		"fastcdc":        {892, "e93524525c79be7503c6d7cf5e6b03fea148873760b556e34af6529555071461"},
+		"fastcdc4stadia": {1007, "8b1264d4f0db1660f4afb5a46086dff39b4082973e1aa887286df80a62949d56"},
+	}
+	data, err := os.ReadFile("../../testdata/chunker.input")
+	require.NoError(t, err)
+
+	runTestForChunkers(t, func(t *testing.T, chunkerName string) {
+		require.Contains(t, expected, chunkerName)
+		c, err := NewChunker(chunkerName, bytes.NewReader(data), ChunkerParams{Min: 256, Avg: 1024, Max: 4096})
+		require.NoError(t, err)
+
+		var chunks int
+		h := sha256.New()
+		for {
+			_, b, err := c.Next()
+			require.NoError(t, err)
+			if len(b) == 0 {
+				break
+			}
+			chunks++
+			fmt.Fprintln(h, len(b))
+		}
+		assert.Equal(t, expected[chunkerName].chunks, chunks, "number of chunks")
+		require.Equal(t, expected[chunkerName].hash, hex.EncodeToString(h.Sum(nil)), "chunk sizes")
+	})
 }
 
 func join(slices ...[]byte) []byte {

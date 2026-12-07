@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha512"
 	"fmt"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,114 +18,95 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Chunking a file with any number of workers has to produce the same chunks as
+// reading it from start to end. The files are a random mix of data and nulls,
+// which workers skip ahead in. Run with -race, this also confirms that workers
+// have stopped by the time the index is returned.
 func TestParallelChunking(t *testing.T) {
-	null := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand1 := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand.Read(rand1)
-	rand2 := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand.Read(rand2)
+	const chunkMax = 4096
+	params := chunkers.ChunkerParams{Min: 256, Avg: 1024, Max: chunkMax}
 
-	tests := map[string][][]byte{
-		"random input":    {rand1, rand2, rand1, rand2, rand1},
-		"leading null":    {null, null, null, null, rand1, rand2},
-		"trailing null":   {rand1, rand2, null, null, null, null},
-		"middle null":     {rand1, null, null, null, null, rand2},
-		"spread out null": {rand1, null, null, null, rand1, null, null, null, rand2},
-	}
-
-	for name, input := range tests {
+	for _, name := range chunkers.RegisteredNames() {
 		t.Run(name, func(t *testing.T) {
-			// Put the input data into a file for chunking
-			f := filepath.Join(t.TempDir(), "input")
-			b := join(input...)
-			require.NoError(t, os.WriteFile(f, b, 0644))
+			rng := mrand.New(mrand.NewPCG(1, 2))
+			dir := t.TempDir()
+			f := filepath.Join(dir, "input")
+			settings := chunkers.ChunkingSettings{ChunkerName: name, ChunkerParams: params}
 
-			// Chunk the file single stream first to use the results as reference for
-			// the parallel chunking
-			c, err := chunkers.NewChunkerFromSettings(bytes.NewReader(b), chunkers.DefaultChunkingSettings())
-			if err != nil {
-				t.Fatal(err)
+			// Most chunkers only use one worker
+			files := 5
+			if chunkers.FindChunkerByName(name).Parallelizable {
+				files = 50
 			}
-			var expected []IndexChunk
-			for {
-				start, buf, err := c.Next()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(buf) == 0 {
-					break
-				}
-				id := ChunkID(sha512.Sum512_256(buf))
-				expected = append(expected, IndexChunk{Start: start, Size: uint64(len(buf)), ID: id})
-			}
-
-			// Chunk the file with the parallel chunking algorithm and different degrees of concurrency
-			for n := 1; n <= 10; n++ {
-				t.Run(fmt.Sprintf("%s, n=%d", name, n), func(t *testing.T) {
-					index, _, err := IndexFromFile(
-						context.Background(),
-						f,
-						n,
-						chunkers.DefaultChunkingSettings(),
-						NewProgressBar(""),
-					)
-					if err != nil {
-						t.Fatal(err)
-					}
-
-					for i := range expected {
-						if expected[i] != index.Chunks[i] {
-							t.Fatal("chunks from parallel splitter don't match single stream chunks")
+			for i := range files {
+				var (
+					b      []byte
+					pieces [][]byte
+					sizes  strings.Builder
+				)
+				for range rng.IntN(8) + 1 {
+					piece := make([]byte, rng.IntN(10*chunkMax)+1)
+					switch rng.IntN(3) {
+					case 0: // random data
+						for i := range piece {
+							piece[i] = byte(rng.Uint32())
+						}
+						pieces = append(pieces, piece)
+					case 1: // data that's in the file already
+						if len(pieces) > 0 {
+							piece = pieces[rng.IntN(len(pieces))]
 						}
 					}
-				})
+					b = append(b, piece...)
+					fmt.Fprintln(&sizes, len(piece))
+				}
+				require.NoError(t, os.WriteFile(f, b, 0644))
+				if name == "segmentaware" {
+					source := filepath.Join(dir, "segments.csv")
+					require.NoError(t, os.WriteFile(source, []byte(sizes.String()), 0644))
+					settings.ChunkerParams.Options = "segmentsSource=" + source
+				}
+
+				// Chunk it as a single stream to get the expected result
+				c, err := chunkers.NewChunkerFromSettings(bytes.NewReader(b), settings)
+				require.NoError(t, err)
+				var expected []IndexChunk
+				for {
+					start, buf, err := c.Next()
+					require.NoError(t, err)
+					if len(buf) == 0 {
+						break
+					}
+					expected = append(expected, IndexChunk{Start: start, Size: uint64(len(buf)), ID: Digest.Sum(buf)})
+				}
+
+				for _, n := range []int{1, 2, 3, 8} {
+					index, _, err := IndexFromFile(context.Background(), f, n, settings, NullProgressBar{})
+					require.NoError(t, err)
+					require.True(t, slices.Equal(expected, index.Chunks),
+						"file %d, n=%d: chunks don't match those of a single stream", i, n)
+				}
 			}
 		})
 	}
 }
 
-// TestIndexFromFileStats exercises the parallel chunker's early-EOF/straggler
-// path (null-heavy inputs, multiple workers) and asserts the returned
-// ChunkingStats. It guards the data race where IndexFromFile copied stats by
-// value while worker goroutines were still atomically updating them: with the
-// join in place the counters must be complete and deterministic for every
-// worker count. Run under -race to catch a regression of the join.
-func TestIndexFromFileStats(t *testing.T) {
-	null := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rnd := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand.Read(rnd)
+// An index is only returned if the whole file could be read.
+func TestIndexFromFileError(t *testing.T) {
+	t.Run("read error", func(t *testing.T) {
+		// A directory can be opened, but not read
+		_, _, err := IndexFromFile(context.Background(), t.TempDir(), 4, chunkers.DefaultChunkingSettings(), NullProgressBar{})
+		require.Error(t, err)
+	})
 
-	tests := map[string][][]byte{
-		"trailing null":   {rnd, rnd, null, null, null, null},
-		"middle null":     {rnd, null, null, null, null, rnd},
-		"spread out null": {rnd, null, null, null, rnd, null, null, null, rnd},
-	}
-
-	for name, input := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := filepath.Join(t.TempDir(), "input")
-			require.NoError(t, os.WriteFile(f, join(input...), 0644))
-
-			for n := 2; n <= 8; n++ {
-				t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
-					index, stats, err := IndexFromFile(
-						context.Background(),
-						f,
-						n,
-						chunkers.DefaultChunkingSettings(),
-						NewProgressBar(""),
-					)
-					require.NoError(t, err)
-					require.Equal(t, uint64(len(index.Chunks)), stats.ChunksAccepted,
-						"ChunksAccepted should equal len(index.Chunks)")
-					require.GreaterOrEqual(t, stats.ChunksProduced, stats.ChunksAccepted,
-						"ChunksProduced should be >= ChunksAccepted")
-					require.NotZero(t, stats.ChunksProduced,
-						"workers should have produced chunks")
-				})
-			}
-		})
-	}
+	t.Run("interrupted", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "input")
+		require.NoError(t, os.WriteFile(f, make([]byte, 10*chunkers.DefaultChunkSizeMax), 0644))
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := IndexFromFile(ctx, f, 4, chunkers.DefaultChunkingSettings(), NullProgressBar{})
+		require.ErrorIs(t, err, Interrupted{})
+	})
 }
 
 // TestIndexFromFileDigestFlag verifies that when chunking a catar, the index
