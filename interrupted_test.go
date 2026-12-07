@@ -5,23 +5,29 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 )
 
-// cancelProgressBar calls a function once progress is made for the nth time.
+// cancelProgressBar calls a function once progress is made for the nth time. Any
+// further progress has to wait for that, or the rest of the work could be done by
+// then.
 type cancelProgressBar struct {
 	NullProgressBar
-	n      int32
-	calls  atomic.Int32
+	n      int
+	mu     sync.Mutex
+	calls  int
 	cancel func()
 }
 
 func (p *cancelProgressBar) Add(int) int {
-	if p.calls.Add(1) == p.n {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.calls == p.n {
 		p.cancel()
 	}
 	return 0

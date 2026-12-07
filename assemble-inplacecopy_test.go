@@ -100,23 +100,11 @@ func TestInPlaceMoveCloneBlocks(t *testing.T) {
 		require.NoError(t, err)
 		return got
 	}
-	stubClone := func(t *testing.T, clone func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error) {
-		orig := cloneRange
-		cloneRange = clone
-		t.Cleanup(func() { cloneRange = orig })
-	}
-
 	t.Run("clone", func(t *testing.T) {
 		var calls [][3]uint64
-		stubClone(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			calls = append(calls, [3]uint64{srcOffset, srcLength, dstOffset})
-			// Stand in for the clone by copying the range
-			b := make([]byte, srcLength)
-			if _, err := src.ReadAt(b, int64(srcOffset)); err != nil {
-				return err
-			}
-			_, err := dst.WriteAt(b, int64(dstOffset))
-			return err
+			return copyAsClone(dst, src, srcOffset, srcLength, dstOffset)
 		})
 		s, f := move(t)
 		copied, cloned, err := s.Execute(f)
@@ -128,7 +116,7 @@ func TestInPlaceMoveCloneBlocks(t *testing.T) {
 	})
 
 	t.Run("clone refused", func(t *testing.T) {
-		stubClone(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			return errors.New("simulated clone failure")
 		})
 		s, f := move(t)
