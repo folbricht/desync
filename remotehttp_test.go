@@ -43,277 +43,118 @@ func TestHTTPStoreURL(t *testing.T) {
 	}
 }
 
-func TestHasChunk(t *testing.T) {
-	var attemptCount int
+// Server errors are retried, others aren't.
+func TestRemoteHTTPRetry(t *testing.T) {
+	const ok, created, badRequest, forbidden, notFound, badGateway = http.StatusOK, http.StatusCreated,
+		http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway
+	const retry = 5
+	data := []byte("some data")
+	chunk := NewChunk(data)
 
+	var (
+		responses []int // the last one is repeated
+		requests  int
+		body      []byte // of the server's response
+		received  []byte
+	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attemptCount++
-		switch r.URL.String() {
-		case "/0000/0000000100000000000000000000000000000000000000000000000000000000.cacnk":
-			w.WriteHeader(http.StatusOK)
-		case "/0000/0000000200000000000000000000000000000000000000000000000000000000.cacnk":
-			w.WriteHeader(http.StatusNotFound)
-		case "/0000/0000000300000000000000000000000000000000000000000000000000000000.cacnk":
-			w.WriteHeader(http.StatusBadRequest)
-		case "/0000/0000000400000000000000000000000000000000000000000000000000000000.cacnk":
-			w.WriteHeader(http.StatusForbidden)
-		case "/0000/0000000500000000000000000000000000000000000000000000000000000000.cacnk":
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, "Bad Gateway")
-		case "/0000/0000000600000000000000000000000000000000000000000000000000000000.cacnk":
-			if attemptCount >= 2 {
-				w.WriteHeader(http.StatusOK)
-			} else {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, "Bad Gateway")
-			}
-		case "/0000/0000000700000000000000000000000000000000000000000000000000000000.cacnk":
-			if attemptCount >= 3 {
-				w.WriteHeader(http.StatusNotFound)
-			} else {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, "Bad Gateway")
-			}
-		default:
-			w.WriteHeader(http.StatusBadRequest)
+		status := responses[min(requests, len(responses)-1)]
+		requests++
+		received, _ = io.ReadAll(r.Body)
+		w.WriteHeader(status)
+		if status == ok {
+			_, _ = w.Write(body)
 		}
 	}))
 	defer ts.Close()
-	u, _ := url.Parse(ts.URL)
+	u, err := url.Parse(ts.URL)
+	require.NoError(t, err)
+	s, err := NewRemoteHTTPStore(u, StoreOptions{ErrorRetry: retry, ErrorRetryBaseInterval: time.Microsecond, Uncompressed: true})
+	require.NoError(t, err)
 
-	tests := map[string]struct {
-		chunkId      ChunkID
-		hasChunk     bool
-		hasError     bool
-		attemptCount int
-	}{
-		// The default case is a successful chunk test operation
-		"chunk exists": {ChunkID{0, 0, 0, 1}, true, false, 1},
-		// HTTP 404 Not Found - Testing a chunk that does not exist should result in an immediate 'does not exist' response
-		"chunk does not exist": {ChunkID{0, 0, 0, 2}, false, false, 1},
-		// HTTP 400 Bad Request - should fail immediately
-		"bad request": {ChunkID{0, 0, 0, 3}, false, true, 1},
-		// HTTP 403 Forbidden - should fail immediately
-		"forbidden": {ChunkID{0, 0, 0, 4}, false, true, 1},
-		// HTTP 503 Bad Gateway - should retry, but ultimately fail
-		"permanent 503": {ChunkID{0, 0, 0, 5}, false, true, 5},
-		// HTTP 503 Bad Gateway - should retry, and a subsequent successful call should return that the chunk exists
-		"temporary 503, then chunk exists": {ChunkID{0, 0, 0, 6}, true, false, 2},
-		// HTTP 503 Bad Gateway - should retry, and a subsequent successful call should report that the chunk does not exist immediately
-		"temporary 503, then chunk does not exist": {ChunkID{0, 0, 0, 7}, false, false, 3},
-	}
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			u.Path = "/"
-			s, err := NewRemoteHTTPStore(u, StoreOptions{ErrorRetry: 5, ErrorRetryBaseInterval: time.Microsecond})
-			require.NoError(t, err)
-
-			attemptCount = 0
-			hasChunk, err := s.HasChunk(test.chunkId)
-			assert.Equal(t, test.hasChunk, hasChunk)
-			if test.hasError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-			assert.Equal(t, test.attemptCount, attemptCount)
-		})
-	}
-}
-
-func TestGetChunk(t *testing.T) {
-	var attemptCount int
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attemptCount++
-		switch r.URL.String() {
-		case "/3bc8/3bc8e3230df5515b1b40e938e49ebc765c6157d4cf4e2b9d5f9c272571365395":
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "Chunk Content String 1")
-		case "/0000/0000000100000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "Chunk Content With hash mismatch")
-		case "/0000/0000000200000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusNotFound)
-		case "/0000/0000000300000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, "BadRequest")
-		case "/0000/0000000400000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, "Forbidden")
-		case "/0000/0000000500000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, "Bad Gateway")
-		case "/65a1/65a128d0658c4cf0941771c7090fea6d9c6f981810659c24c91ba23edd71574b":
-			if attemptCount >= 2 {
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, "Chunk Content String 6")
-			} else {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, "Bad Gateway")
-			}
-		case "/0000/0000000700000000000000000000000000000000000000000000000000000000":
-			if attemptCount >= 3 {
-				w.WriteHeader(http.StatusNotFound)
-			} else {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, "Bad Gateway")
-			}
-		default:
-			w.WriteHeader(http.StatusBadRequest)
+	get := func() error {
+		c, err := s.GetChunk(chunk.ID())
+		if err != nil {
+			return err
 		}
-	}))
-	defer ts.Close()
-	u, _ := url.Parse(ts.URL)
-
-	tests := map[string]struct {
-		chunkId      ChunkID
-		content      string
-		hasError     bool
-		attemptCount int
-	}{
-
-		// The default case is a successful get chunk operation
-		"chunk exists": {ChunkID{0x3b, 0xc8, 0xe3, 0x23, 0x0d, 0xf5, 0x51, 0x5b, 0x1b, 0x40, 0xe9, 0x38, 0xe4, 0x9e, 0xbc, 0x76, 0x5c, 0x61, 0x57, 0xd4, 0xcf, 0x4e, 0x2b, 0x9d, 0x5f, 0x9c, 0x27, 0x25, 0x71, 0x36, 0x53, 0x95}, "Chunk Content String 1", false, 1},
-		// Fetching a chunk where the hash does not match the contents should fail for a store where verification is enabled
-		"chunk exists, but invalid hash": {ChunkID{0, 0, 0, 1}, "", true, 1},
-		// HTTP 404 Not Found - Fetching a chunk that does not exist should fail immediately
-		"chunk does not exist": {ChunkID{0, 0, 0, 2}, "", true, 1},
-		// HTTP 400 Bad Request - should fail immediately
-		"bad request": {ChunkID{0, 0, 0, 3}, "", true, 1},
-		// HTTP 403 Forbidden - should fail immediately
-		"forbidden": {ChunkID{0, 0, 0, 4}, "", true, 1},
-		// HTTP 503 Bad Gateway - should retry, but ultimately fail
-		"permanent 503": {ChunkID{0, 0, 0, 5}, "", true, 5},
-		// HTTP 503 Bad Gateway - should retry, and a subsequent successful call should return a successful chunk
-		"temporary 503, then chunk exists": {ChunkID{0x65, 0xa1, 0x28, 0xd0, 0x65, 0x8c, 0x4c, 0xf0, 0x94, 0x17, 0x71, 0xc7, 0x09, 0x0f, 0xea, 0x6d, 0x9c, 0x6f, 0x98, 0x18, 0x10, 0x65, 0x9c, 0x24, 0xc9, 0x1b, 0xa2, 0x3e, 0xdd, 0x71, 0x57, 0x4b}, "Chunk Content String 6", false, 2},
-		// HTTP 503 Bad Gateway - should retry, and a subsequent successful call should report that the chunk does not exist, thereby failing immediately
-		"temporary 503, then chunk does not exist": {ChunkID{0, 0, 0, 7}, "", true, 3},
+		got, err := c.Data()
+		require.Equal(t, data, got)
+		return err
 	}
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			u.Path = "/"
-			s, err := NewRemoteHTTPStore(u, StoreOptions{ErrorRetry: 5, ErrorRetryBaseInterval: time.Microsecond, Uncompressed: true})
-			require.NoError(t, err)
-
-			attemptCount = 0
-			content, err := s.GetChunk(test.chunkId)
-			content_string := ""
-			if content != nil {
-				uncompressedContent, _ := content.Data()
-				content_string = string(uncompressedContent)
-			}
-			assert.Equal(t, test.content, content_string)
-			if test.hasError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-			assert.Equal(t, test.attemptCount, attemptCount)
-		})
-	}
-}
-
-func TestPutChunk(t *testing.T) {
-	var attemptCount int
-	var writtenContent []byte
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attemptCount++
-		switch r.URL.String() {
-		case "/3bc8/3bc8e3230df5515b1b40e938e49ebc765c6157d4cf4e2b9d5f9c272571365395":
-			content, err := io.ReadAll(r.Body)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, err.Error())
-			} else {
-				writtenContent = content
-				w.WriteHeader(http.StatusOK)
-			}
-		case "/3cc8/3cc8e3230df5515b1b40e938e49ebc765c6157d4cf4e2b9d5f9c272571365395":
-			content, err := io.ReadAll(r.Body)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, err.Error())
-			} else {
-				writtenContent = content
-				w.WriteHeader(http.StatusCreated)
-			}
-		case "/0000/0000000300000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, "BadRequest")
-		case "/0000/0000000400000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, "Forbidden")
-		case "/0000/0000000500000000000000000000000000000000000000000000000000000000":
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, "Bad Gateway")
-		case "/65a1/65a128d0658c4cf0941771c7090fea6d9c6f981810659c24c91ba23edd71574b":
-			if attemptCount >= 2 {
-				content, err := io.ReadAll(r.Body)
-				if err != nil {
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = io.WriteString(w, err.Error())
-				} else {
-					writtenContent = content
-					w.WriteHeader(http.StatusOK)
-				}
-			} else {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, "Bad Gateway")
-			}
-		default:
-			w.WriteHeader(http.StatusBadRequest)
+	has := func(expected bool) func() error {
+		return func() error {
+			hasChunk, err := s.HasChunk(chunk.ID())
+			require.Equal(t, expected, hasChunk)
+			return err
 		}
-	}))
-	defer ts.Close()
-	u, _ := url.Parse(ts.URL)
-
-	tests := map[string]struct {
-		chunkId        ChunkID
-		content        string
-		writtenContent string
-		hasError       bool
-		attemptCount   int
-	}{
-		// The typical path is a successful store operation
-		"store chunk successful": {ChunkID{0x3b, 0xc8, 0xe3, 0x23, 0x0d, 0xf5, 0x51, 0x5b, 0x1b, 0x40, 0xe9, 0x38, 0xe4, 0x9e, 0xbc, 0x76, 0x5c, 0x61, 0x57, 0xd4, 0xcf, 0x4e, 0x2b, 0x9d, 0x5f, 0x9c, 0x27, 0x25, 0x71, 0x36, 0x53, 0x95}, "Chunk Content String 1", "Chunk Content String 1", false, 1},
-		// Some servers return 201/StatusCreated for a PUT
-		"store chunk successful - created": {ChunkID{0x3c, 0xc8, 0xe3, 0x23, 0x0d, 0xf5, 0x51, 0x5b, 0x1b, 0x40, 0xe9, 0x38, 0xe4, 0x9e, 0xbc, 0x76, 0x5c, 0x61, 0x57, 0xd4, 0xcf, 0x4e, 0x2b, 0x9d, 0x5f, 0x9c, 0x27, 0x25, 0x71, 0x36, 0x53, 0x95}, "Chunk Content String 1", "Chunk Content String 1", false, 1},
-		// Attempting to store a chunk with null content will be errored by the library itself, and will not result in any HTTP requests
-		"store chunk not allowed with no chunk content": {ChunkID{0, 0, 0, 2}, "", "", true, 0},
-		// HTTP 400 Bad Request - should fail immediately
-		"bad request": {ChunkID{0, 0, 0, 3}, "3", "", true, 1},
-		// HTTP 403 Forbidden - should fail immediately
-		"forbidden": {ChunkID{0, 0, 0, 4}, "4", "", true, 1},
-		// HTTP 503 Bad Gateway - should retry, but ultimately fail
-		"permanent 503": {ChunkID{0, 0, 0, 5}, "5", "", true, 5},
-		// HTTP 503 Bad Gateway - should retry, and a subsequent successful call should make the entire operation succeed
-		"temporary 503, then store chunk successful": {ChunkID{0x65, 0xa1, 0x28, 0xd0, 0x65, 0x8c, 0x4c, 0xf0, 0x94, 0x17, 0x71, 0xc7, 0x09, 0x0f, 0xea, 0x6d, 0x9c, 0x6f, 0x98, 0x18, 0x10, 0x65, 0x9c, 0x24, 0xc9, 0x1b, 0xa2, 0x3e, 0xdd, 0x71, 0x57, 0x4b}, "Chunk Content String 6", "Chunk Content String 6", false, 2},
 	}
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			u.Path = "/"
-			s, err := NewRemoteHTTPStore(u, StoreOptions{ErrorRetry: 5, ErrorRetryBaseInterval: time.Microsecond, Uncompressed: true})
-			require.NoError(t, err)
+	put := func() error {
+		err := s.StoreChunk(chunk)
+		require.Equal(t, data, received)
+		return err
+	}
 
-			attemptCount = 0
-			writtenContent = nil
-			chunk, _ := NewChunkWithID(test.chunkId, []byte(test.content), true)
-			err = s.StoreChunk(chunk)
-			writtenContentString := ""
-			if writtenContent != nil {
-				writtenContentString = string(writtenContent)
-			}
-			assert.Equal(t, test.writtenContent, writtenContentString)
-			if test.hasError {
-				assert.Error(t, err)
+	for name, test := range map[string]struct {
+		operation func() error
+		responses []int
+		requests  int
+		fails     bool
+	}{
+		"get":                               {get, []int{ok}, 1, false},
+		"get bad request":                   {get, []int{badRequest}, 1, true},
+		"get forbidden":                     {get, []int{forbidden}, 1, true},
+		"get permanent error":               {get, []int{badGateway}, retry, true},
+		"get temporary error":               {get, []int{badGateway, ok}, 2, false},
+		"get temporary error, then missing": {get, []int{badGateway, badGateway, notFound}, 3, true},
+
+		"has":                               {has(true), []int{ok}, 1, false},
+		"has missing":                       {has(false), []int{notFound}, 1, false},
+		"has bad request":                   {has(false), []int{badRequest}, 1, true},
+		"has forbidden":                     {has(false), []int{forbidden}, 1, true},
+		"has permanent error":               {has(false), []int{badGateway}, retry, true},
+		"has temporary error":               {has(true), []int{badGateway, ok}, 2, false},
+		"has temporary error, then missing": {has(false), []int{badGateway, badGateway, notFound}, 3, false},
+
+		"put":                 {put, []int{ok}, 1, false},
+		"put created":         {put, []int{created}, 1, false}, // some servers return this
+		"put bad request":     {put, []int{badRequest}, 1, true},
+		"put forbidden":       {put, []int{forbidden}, 1, true},
+		"put permanent error": {put, []int{badGateway}, retry, true},
+		"put temporary error": {put, []int{badGateway, ok}, 2, false}, // sends the data again
+	} {
+		t.Run(name, func(t *testing.T) {
+			responses, requests, body, received = test.responses, 0, data, nil
+			err := test.operation()
+			if test.fails {
+				require.Error(t, err)
 			} else {
-				assert.NoError(t, err)
+				require.NoError(t, err)
 			}
-			assert.Equal(t, test.attemptCount, attemptCount)
+			require.Equal(t, test.requests, requests)
 		})
 	}
+
+	// Routers try the next store, but only with this type of error
+	t.Run("get missing", func(t *testing.T) {
+		responses, requests = []int{notFound}, 0
+		_, err := s.GetChunk(chunk.ID())
+		require.Equal(t, ChunkMissing{chunk.ID()}, err)
+		require.Equal(t, 1, requests)
+	})
+
+	t.Run("get invalid", func(t *testing.T) {
+		responses, requests, body = []int{ok}, 0, []byte("other data")
+		_, err := s.GetChunk(chunk.ID())
+		require.ErrorAs(t, err, &ChunkInvalid{})
+		require.Equal(t, 1, requests)
+	})
+
+	t.Run("put without data", func(t *testing.T) {
+		requests = 0
+		c, _ := NewChunkWithID(chunk.ID(), nil, true)
+		require.Error(t, s.StoreChunk(c))
+		require.Zero(t, requests)
+	})
 }
 
 // When retries are exhausted on a server error, the returned error must

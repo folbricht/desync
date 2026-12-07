@@ -664,7 +664,7 @@ func TestAssembleIntegration(t *testing.T) {
 		//   Pos 2 (C): skip in-place — C is at offset 1792 in both seed and target.
 		//   Pos 3 (F): file seed — F is not in the in-place seed, found in file seed.
 		//              D's in-place read [2304:3200] overlaps F's write [2304:3456],
-		//              so D's read must complete first (enforced by inPlaceReads).
+		//              so D's read must complete first.
 		//   Pos 4 (G): self-seed — G appears at both pos 4 and 5. Self-seed copies
 		//              from pos 5 (requires source position > target position).
 		//   Pos 5 (G): store — self-seed can't source from itself (p <= startPos).
@@ -839,57 +839,32 @@ func TestAssembleIntegration(t *testing.T) {
 	}
 }
 
-// Whether a seed is used in place depends on its data file being the target
-// of the assembly, not on how the seed was created.
-func TestAssembleSeedOnTarget(t *testing.T) {
+// A seed that isn't the target, like when extracting into a temporary file that
+// replaces the seed's file later, is read from and not rearranged.
+func TestAssembleSeedOfOtherFile(t *testing.T) {
 	chunks := randomChunks(1024, 768)
 	a, b := chunks[0], chunks[1]
-	oldIdx, oldContent := chunkIndex(a, b), chunkContent(a, b)
-	newIdx, expected := chunkIndex(b, a), chunkContent(b, a)
+	oldContent := chunkContent(a, b)
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	require.NoError(t, os.WriteFile(old, oldContent, 0644))
+	target := filepath.Join(dir, "target")
+	seed, err := NewFileSeed(target, old, chunkIndex(a, b), IndexRegenerationSettings{})
+	require.NoError(t, err)
 
 	// The store is empty, all data has to come from the seed
-	store := chunkStore()
+	stats, err := AssembleFile(context.Background(), target, chunkIndex(b, a), chunkStore(), []Seed{seed}, testAssembleOptions)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), stats.ChunksFromSeeds)
 
-	t.Run("file seed on the target", func(t *testing.T) {
-		// Reading from the target while writing to it would overwrite
-		// chunks before they're copied. The seed has to be used in place.
-		target := filepath.Join(t.TempDir(), "target")
-		require.NoError(t, os.WriteFile(target, oldContent, 0644))
-		seed, err := NewFileSeed(target, target, oldIdx, IndexRegenerationSettings{})
-		require.NoError(t, err)
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, chunkContent(b, a), got)
 
-		stats, err := AssembleFile(context.Background(), target, newIdx, store, []Seed{seed}, testAssembleOptions)
-		require.NoError(t, err)
-		assert.Equal(t, uint64(2), stats.ChunksInPlace)
-
-		got, err := os.ReadFile(target)
-		require.NoError(t, err)
-		require.Equal(t, expected, got)
-	})
-
-	t.Run("file seed of another file", func(t *testing.T) {
-		// Like extracting into a temporary file that replaces the seed's
-		// file later. The seed is read from, not rearranged.
-		dir := t.TempDir()
-		old := filepath.Join(dir, "old")
-		require.NoError(t, os.WriteFile(old, oldContent, 0644))
-		target := filepath.Join(dir, "target")
-		seed, err := NewFileSeed(target, old, oldIdx, IndexRegenerationSettings{})
-		require.NoError(t, err)
-
-		stats, err := AssembleFile(context.Background(), target, newIdx, store, []Seed{seed}, testAssembleOptions)
-		require.NoError(t, err)
-		assert.Equal(t, uint64(2), stats.ChunksFromSeeds)
-
-		got, err := os.ReadFile(target)
-		require.NoError(t, err)
-		require.Equal(t, expected, got)
-
-		// The seed's own file is left alone
-		got, err = os.ReadFile(old)
-		require.NoError(t, err)
-		require.Equal(t, oldContent, got)
-	})
+	// The seed's own file is left alone
+	got, err = os.ReadFile(old)
+	require.NoError(t, err)
+	require.Equal(t, oldContent, got)
 }
 
 // TestAssembleDuplicateOfChunkInPlace extracts over a file that holds a chunk

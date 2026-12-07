@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -21,8 +20,7 @@ func TestChunkServerReadCommand(t *testing.T) {
 	outdir := t.TempDir()
 
 	// Start a read-only server
-	addr, cancel := startChunkServer(t, "-s", "testdata/blob1.store")
-	defer cancel()
+	addr := startServer(t, newChunkServerCommand, "-s", "testdata/blob1.store")
 	store := fmt.Sprintf("http://%s/", addr)
 
 	// Run an "extract" command to confirm the chunk server provides chunks
@@ -61,8 +59,7 @@ func TestChunkServerWriteCommand(t *testing.T) {
 	outdir := t.TempDir()
 
 	// Start a (writable) server
-	addr, cancel := startChunkServer(t, "-s", outdir, "-w")
-	defer cancel()
+	addr := startServer(t, newChunkServerCommand, "-s", outdir, "-w")
 	store := fmt.Sprintf("http://%s/", addr)
 
 	// Run a "chop" command to confirm the chunk server can be used to write chunks
@@ -80,129 +77,38 @@ func TestChunkServerWriteCommand(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
-func TestChunkServerVerifiedTLS(t *testing.T) {
-	outdir := t.TempDir()
 
-	// Start a (writable) server
-	addr, cancel := startChunkServer(t, "-s", "testdata/blob1.store", "--key", "testdata/server.key", "--cert", "testdata/server.crt")
-	defer cancel()
-	_, port, _ := net.SplitHostPort(addr)
-	store := fmt.Sprintf("https://localhost:%s/", port)
+func TestChunkServerTLS(t *testing.T) {
+	serverCert := []string{"--key", "testdata/server.key", "--cert", "testdata/server.crt"}
+	mutual := append([]string{"--mutual-tls", "--client-ca", "testdata/ca.crt"}, serverCert...)
+	clientCert := []string{"--client-key", "testdata/client.key", "--client-cert", "testdata/client.crt"}
+	ca := []string{"--ca-cert", "testdata/ca.crt"}
 
-	// Run the "extract" command to confirm the TLS chunk server can be used
-	extractCmd := newExtractCommand(context.Background())
-	extractCmd.SetArgs([]string{"--ca-cert", "testdata/ca.crt", "-s", store, "testdata/blob1.caibx", filepath.Join(outdir, "blob1")})
-	extractCmd.SetOut(io.Discard)
-	extractCmd.SetErr(io.Discard)
-	_, err := extractCmd.ExecuteC()
-	require.NoError(t, err)
-}
-
-func TestChunkServerInsecureTLS(t *testing.T) {
-	outdir := t.TempDir()
-
-	stderr = io.Discard
-	stdout = io.Discard
-
-	// Start a (writable) server
-	addr, cancel := startChunkServer(t, "-s", "testdata/blob1.store", "--key", "testdata/server.key", "--cert", "testdata/server.crt")
-	defer cancel()
-	_, port, _ := net.SplitHostPort(addr)
-	store := fmt.Sprintf("https://localhost:%s/", port)
-
-	// Run the "extract" command accepting any cert  to confirm the TLS chunk server can be used
-	extractCmd := newExtractCommand(context.Background())
-	extractCmd.SetArgs([]string{"-t", "-s", store, "testdata/blob1.caibx", filepath.Join(outdir, "blob1")})
-	// extractCmd.SetOutput(io.Discard)
-	_, err := extractCmd.ExecuteC()
-	require.NoError(t, err)
-
-	// Run the "extract" command without accepting any cert. Should fail.
-	extractCmd = newExtractCommand(context.Background())
-	extractCmd.SetOut(io.Discard)
-	extractCmd.SetErr(io.Discard)
-	extractCmd.SetArgs([]string{"-s", store, "testdata/blob1.caibx", filepath.Join(outdir, "blob1")})
-	extractCmd.SetOut(io.Discard)
-	extractCmd.SetErr(io.Discard)
-	_, err = extractCmd.ExecuteC()
-	require.Error(t, err)
-
-}
-
-func TestChunkServerMutualTLS(t *testing.T) {
-	outdir := t.TempDir()
-
-	stderr = io.Discard
-	stdout = io.Discard
-
-	// Start a (writable) server
-	addr, cancel := startChunkServer(t,
-		"-s", "testdata/blob1.store",
-		"--mutual-tls",
-		"--key", "testdata/server.key",
-		"--cert", "testdata/server.crt",
-		"--client-ca", "testdata/ca.crt",
-	)
-	defer cancel()
-	_, port, _ := net.SplitHostPort(addr)
-	store := fmt.Sprintf("https://localhost:%s/", port)
-
-	// Run the "extract" command to confirm the TLS chunk server can be used
-	extractCmd := newExtractCommand(context.Background())
-	extractCmd.SetArgs([]string{
-		"--client-key", "testdata/client.key",
-		"--client-cert", "testdata/client.crt",
-		"--ca-cert", "testdata/ca.crt",
-		"-s", store, "testdata/blob1.caibx", filepath.Join(outdir, "blob1")})
-	_, err := extractCmd.ExecuteC()
-	require.NoError(t, err)
-
-	// Same without client certs, should fail.
-	extractCmd = newExtractCommand(context.Background())
-	extractCmd.SetArgs([]string{
-		"--ca-cert", "testdata/ca.crt",
-		"-s", store, "testdata/blob1.caibx", filepath.Join(outdir, "blob1")})
-	extractCmd.SetOut(io.Discard)
-	extractCmd.SetErr(io.Discard)
-	_, err = extractCmd.ExecuteC()
-	require.Error(t, err)
-}
-
-func startChunkServer(t *testing.T, args ...string) (string, context.CancelFunc) {
-	addr := freeLocalAddr(t)
-	return addr, startChunkServerOnAddr(t, addr, args...)
-}
-
-// freeLocalAddr finds a free local address with a port that can be used to
-// run a server on.
-func freeLocalAddr(t *testing.T) string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
-}
-
-// startChunkServerOnAddr starts a chunk server on the given address. The
-// server goroutine reads package globals like the config during startup,
-// so tests that modify those need to do that before calling this.
-func startChunkServerOnAddr(t *testing.T, addr string, args ...string) context.CancelFunc {
-	// Flush any handlers that were registered in the default mux before
-	http.DefaultServeMux = &http.ServeMux{}
-
-	// Start the server in a goroutine. Cancel the context when done
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := newChunkServerCommand(ctx)
-	cmd.SetArgs(append(args, "-l", addr))
-	go func() {
-		if _, err := cmd.ExecuteC(); err != nil && ctx.Err() == nil {
-			t.Errorf("chunk server error: %v", err)
-		}
-	}()
-
-	// Wait a little for the server to start
-	time.Sleep(time.Second)
-	return cancel
+	for _, test := range []struct {
+		name    string
+		server  []string
+		client  []string
+		allowed bool
+	}{
+		{"trusted CA", serverCert, ca, true},
+		{"any certificate", serverCert, []string{"--trust-insecure"}, true},
+		{"unknown CA", serverCert, nil, false},
+		{"mutual", mutual, append(clientCert, ca...), true},
+		{"mutual without client certificate", mutual, ca, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			addr := startServer(t, newChunkServerCommand, append(test.server, "-s", "testdata/blob1.store")...)
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			args := append([]string{"--error-retry", "0", "-s", "https://localhost:" + port + "/"}, test.client...)
+			err = runCommand(newExtractCommand, append(args, "testdata/blob1.caibx", filepath.Join(t.TempDir(), "blob1"))...)
+			if test.allowed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }
 
 // randomEncryptionKey returns a new hex-encoded 256-bit chunk encryption key.
@@ -222,19 +128,12 @@ func TestChunkServerEncryption(t *testing.T) {
 	// Build a client config. The client needs to be setup to talk to the HTTP chunk server
 	// compressed+encrypted. Create a temp JSON config for that HTTP store and load it.
 	// This has to happen before the server starts since its goroutine reads the same
-	// config globals. Restore them afterwards so no other test picks up these options.
-	oldCfgFile, oldCfg := cfgFile, cfg
-	t.Cleanup(func() { cfgFile, cfg = oldCfgFile, oldCfg })
-	cfgFile = filepath.Join(outdir, "config.json")
-	cfg = Config{}
-	cfgFileContent := fmt.Sprintf(`{"store-options": {"%s":{"encryption": true, "encryption-key": "%s"}}}`, store, testEncryptionKey)
-	require.NoError(t, os.WriteFile(cfgFile, []byte(cfgFileContent), 0644))
-	initConfig()
+	// config globals.
+	loadConfig(t, fmt.Sprintf(`{"store-options": {"%s":{"encryption": true, "encryption-key": "%s"}}}`, store, testEncryptionKey))
 
 	// Start a (writable) server, it'll expect compressed+encrypted chunks over
 	// the wire while storing them only compressed in the local store
-	cancel := startChunkServerOnAddr(t, addr, "-s", outdir, "-w", "--skip-verify-read=false", "--skip-verify-write=false", "--encryption-key", testEncryptionKey)
-	defer cancel()
+	startServerOnAddr(t, addr, newChunkServerCommand, "-s", outdir, "-w", "--skip-verify-read=false", "--skip-verify-write=false", "--encryption-key", testEncryptionKey)
 
 	// Run a "chop" command to send some chunks (encrypted) over HTTP, then have the server
 	// store them un-encrypted in its local store.
@@ -268,14 +167,8 @@ func TestChunkServerEnvKeyDoesNotEnableEncryption(t *testing.T) {
 	// elsewhere in the config
 	t.Setenv("DESYNC_ENCRYPTION_KEY", randomEncryptionKey(t))
 
-	// Reset any config a previous test may have loaded
-	oldCfg := cfg
-	cfg = Config{}
-	t.Cleanup(func() { cfg = oldCfg })
-
 	outdir := t.TempDir()
-	addr, cancel := startChunkServer(t, "-s", outdir, "-w")
-	defer cancel()
+	addr := startServer(t, newChunkServerCommand, "-s", outdir, "-w")
 	store := fmt.Sprintf("http://%s/", addr)
 
 	// A plain (compressed, unencrypted) client must be able to write chunks

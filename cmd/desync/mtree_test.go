@@ -62,8 +62,7 @@ func TestMtreeCommandCancelled(t *testing.T) {
 // An index is a location like any other, so it can come from a store or from
 // STDIN, the way every other command that reads one accepts them.
 func TestMtreeCommandIndexLocations(t *testing.T) {
-	addr, cancel := startIndexServer(t, "-s", "testdata")
-	defer cancel()
+	addr := startServer(t, newIndexServerCommand, "-s", "testdata")
 
 	run := func(t *testing.T, setup func(t *testing.T), input string) {
 		t.Helper()

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -18,8 +17,7 @@ import (
 
 func TestIndexServerReadCommand(t *testing.T) {
 	// Start a read-only server
-	addr, cancel := startIndexServer(t, "-s", "testdata")
-	defer cancel()
+	addr := startServer(t, newIndexServerCommand, "-s", "testdata")
 
 	// Run a "list-chunks" command on a valid index to confirm it can be read
 	listCmd := newListCommand(context.Background())
@@ -54,8 +52,7 @@ func TestIndexServerWriteCommand(t *testing.T) {
 	store := t.TempDir()
 
 	// Start a read-write server
-	addr, cancel := startIndexServer(t, "-s", store, "-w")
-	defer cancel()
+	addr := startServer(t, newIndexServerCommand, "-s", store, "-w")
 
 	// This server should allow writing. Confirm by trying to chunk a file with
 	// the "make" command and storing a new index on the index server.
@@ -78,7 +75,7 @@ func TestIndexServerWriteCommand(t *testing.T) {
 // derived from request paths that contain path separators. A backslash is a
 // path separator on Windows but not on POSIX; path.Base (forward-slash only)
 // leaves it intact, so without validation a payload like
-// "/..%5C..%5Cevil.caibx" would escape the store directory on a Windows host.
+// "/..%5Cevil.caibx" would escape the store directory on a Windows host.
 // The handler-level check rejects "/" and "\" regardless of host OS, so this
 // test asserts a flat 400 (and that nothing is written outside the store) on
 // all platforms.
@@ -86,23 +83,24 @@ func TestIndexServerPathTraversal(t *testing.T) {
 	base := t.TempDir()
 	store := filepath.Join(base, "store")
 	require.NoError(t, os.Mkdir(store, 0755))
+	index, err := os.Open("testdata/blob1.caibx")
+	require.NoError(t, err)
+	defer index.Close()
 
-	// Sentinel path one level above the store that must never be created.
-	target := filepath.Join(base, "evil.caibx")
+	addr := startServer(t, newIndexServerCommand, "-s", store, "-w")
+	traversalURL := fmt.Sprintf("http://%s/..%%5Cevil.caibx", addr)
 
-	addr, cancel := startIndexServer(t, "-s", store, "-w")
-	defer cancel()
-
-	traversalURL := fmt.Sprintf("http://%s/..%%5C..%%5Cevil.caibx", addr)
-
-	// PUT must be rejected with 400 and must not truncate/create a file
-	// outside the store directory.
-	req, _ := http.NewRequest("PUT", traversalURL, strings.NewReader("not-a-real-index"))
+	// PUT must be rejected with 400 and must not write anything. The file would
+	// be next to the store on Windows, and in it on others.
+	req, _ := http.NewRequest("PUT", traversalURL, index)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	require.NoFileExists(t, target)
+	files, err := filepath.Glob(filepath.Join(base, "*", "*"))
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.NoFileExists(t, filepath.Join(base, "evil.caibx"))
 
 	// GET and HEAD must also return a flat 400, leaking no file-existence
 	// information (no 404-vs-400 oracle).
@@ -123,8 +121,7 @@ func TestIndexServerPathTraversal(t *testing.T) {
 // guards against the response inversion that previously made HEAD-before-PUT
 // clients clobber existing indexes.
 func TestIndexServerHead(t *testing.T) {
-	addr, cancel := startIndexServer(t, "-s", "testdata")
-	defer cancel()
+	addr := startServer(t, newIndexServerCommand, "-s", "testdata")
 
 	// Existing index -> 200 OK
 	req, _ := http.NewRequest("HEAD", fmt.Sprintf("http://%s/blob1.caibx", addr), nil)
@@ -139,28 +136,6 @@ func TestIndexServerHead(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
-}
-
-func startIndexServer(t *testing.T, args ...string) (string, context.CancelFunc) {
-	// Find a free local port to be used to run the index server on
-	addr := freeLocalAddr(t)
-
-	// Flush any handlers that were registered in the default mux before
-	http.DefaultServeMux = &http.ServeMux{}
-
-	// Start the server in a goroutine. Cancel the context when done
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := newIndexServerCommand(ctx)
-	cmd.SetArgs(append(args, "-l", addr))
-	go func() {
-		if _, err := cmd.ExecuteC(); err != nil && ctx.Err() == nil {
-			t.Errorf("index server error: %v", err)
-		}
-	}()
-
-	// Wait a little for the server to start
-	time.Sleep(time.Second)
-	return addr, cancel
 }
 
 // The options to secure a server have to be passed on to it.
@@ -181,8 +156,7 @@ func TestServerAuthorization(t *testing.T) {
 
 	t.Run("chunk-server", func(t *testing.T) {
 		store := t.TempDir()
-		addr, cancel := startChunkServer(t, "-s", store, "-w", "-u", "--skip-verify-write=false", "--authorization", auth)
-		defer cancel()
+		addr := startServer(t, newChunkServerCommand, "-s", store, "-w", "-u", "--skip-verify-write=false", "--authorization", auth)
 		chunk := "http://" + addr + "/0000/" + strings.Repeat("0", 64)
 		require.Equal(t, http.StatusUnauthorized, status(t, http.MethodGet, chunk, ""))
 		require.Equal(t, http.StatusNotFound, status(t, http.MethodGet, chunk, auth))
@@ -194,8 +168,7 @@ func TestServerAuthorization(t *testing.T) {
 
 	t.Run("index-server", func(t *testing.T) {
 		t.Setenv("DESYNC_HTTP_AUTH", auth)
-		addr, cancel := startIndexServer(t, "-s", "testdata")
-		defer cancel()
+		addr := startServer(t, newIndexServerCommand, "-s", "testdata")
 		index := "http://" + addr + "/blob1.caibx"
 		require.Equal(t, http.StatusUnauthorized, status(t, http.MethodGet, index, ""))
 		require.Equal(t, http.StatusOK, status(t, http.MethodGet, index, auth))

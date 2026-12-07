@@ -34,6 +34,8 @@ func TestVerifyCommand(t *testing.T) {
 	verifyCmd := newVerifyCommand(context.Background())
 	verifyCmd.SetArgs([]string{"-s", store})
 	b := new(bytes.Buffer)
+	oldStderr := stderr
+	t.Cleanup(func() { stderr = oldStderr })
 	stderr = b
 	_, err = verifyCmd.ExecuteC()
 	require.NoError(t, err)

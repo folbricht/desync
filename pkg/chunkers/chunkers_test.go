@@ -25,84 +25,47 @@ func runTestForChunkers(t *testing.T, testFn chunkerTestFn) {
 	}
 }
 
-func testChunkEmptyFile(t *testing.T, chunkerName string) {
-	r := bytes.NewReader([]byte{})
-	c, err := NewChunker(chunkerName, r, DefaultChunkerParams())
-	require.NoError(t, err)
-	start, buf, err := c.Next()
-	require.NoError(t, err)
-	require.Empty(t, buf)
-	require.Equal(t, uint64(0), start)
-}
-
-func TestChunkEmptyFile(t *testing.T) {
-	runTestForChunkers(t, testChunkEmptyFile)
-}
-
-func testChunkSmallFile(t *testing.T, chunkerName string) {
-	b := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	r := bytes.NewReader(b)
-	c, err := NewChunker(chunkerName, r, DefaultChunkerParams())
-	require.NoError(t, err)
-
-	start, buf, err := c.Next()
-	require.NoError(t, err)
-	require.Len(t, buf, len(b))
-	require.Equal(t, uint64(0), start)
-}
-
-func TestChunkSmallFile(t *testing.T) {
-	runTestForChunkers(t, testChunkSmallFile)
-}
-
-// There are no chunk boundaries when all data is nil, make sure we get the
-// max chunk size
+// There are no chunk boundaries when all data is nil, so chunks are as large as they
+// can be.
 func testChunkNoBoundary(t *testing.T, chunkerName string) {
-	b := make([]byte, 1024*1024)
-	r := bytes.NewReader(b)
-	c, err := NewChunker(chunkerName, r, DefaultChunkerParams())
-	require.NoError(t, err)
-	for {
-		start, buf, err := c.Next()
-		require.NoError(t, err)
-		if len(buf) == 0 {
-			break
-		}
-		require.Equal(t, DefaultChunkSizeMax, uint64(len(buf)))
-		require.Zero(t, start%DefaultChunkSizeMax, "unexpected start position %d", start)
+	const min, avg, max = DefaultChunkSizeMin, DefaultChunkSizeAvg, DefaultChunkSizeMax
+	for _, test := range []struct {
+		name     string
+		size     uint64
+		expected []uint64 // chunk sizes
+	}{
+		{"empty", 0, nil},
+		{"small", 16, []uint64{16}},
+		{"min", min, []uint64{min}},
+		{"avg", avg, []uint64{avg}},
+		{"max", max, []uint64{max}},
+		{"more than max", max + 1, []uint64{max, 1}},
+		{"multiple of max", 4 * max, []uint64{max, max, max, max}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, err := NewChunker(chunkerName, bytes.NewReader(make([]byte, test.size)), DefaultChunkerParams())
+			require.NoError(t, err)
+			var (
+				pos   uint64
+				sizes []uint64
+			)
+			for {
+				start, buf, err := c.Next()
+				require.NoError(t, err)
+				if len(buf) == 0 {
+					break
+				}
+				require.Equal(t, pos, start)
+				pos += uint64(len(buf))
+				sizes = append(sizes, uint64(len(buf)))
+			}
+			require.Equal(t, test.expected, sizes)
+		})
 	}
 }
 
 func TestChunkNoBoundary(t *testing.T) {
 	runTestForChunkers(t, testChunkNoBoundary)
-}
-
-// Test with exactly min, avg, max chunk size of data
-func testChunkBounds(t *testing.T, chunkerName string) {
-	for _, c := range []struct {
-		name string
-		size uint64
-	}{
-		{"chunker with exactly min chunk size data", DefaultChunkSizeMin},
-		{"chunker with exactly avg chunk size data", DefaultChunkSizeAvg},
-		{"chunker with exactly max chunk size data", DefaultChunkSizeMax},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			b := make([]byte, c.size)
-			r := bytes.NewReader(b)
-			c, err := NewChunker(chunkerName, r, DefaultChunkerParams())
-			require.NoError(t, err)
-
-			start, buf, err := c.Next()
-			require.NoError(t, err)
-			require.Len(t, buf, len(b))
-			require.Equal(t, uint64(0), start)
-		})
-	}
-}
-
-func TestChunkBounds(t *testing.T) {
-	runTestForChunkers(t, testChunkBounds)
 }
 
 // Test to confirm advancing through the input without producing chunks works.

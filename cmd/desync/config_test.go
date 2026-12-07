@@ -12,16 +12,7 @@ import (
 )
 
 func TestConfigFile(t *testing.T) {
-	cfgFileContent := []byte(`{"store-options": {"/path/to/store/":{"uncompressed": true}}}`)
-	f := filepath.Join(t.TempDir(), "config")
-	require.NoError(t, os.WriteFile(f, cfgFileContent, 0644))
-
-	// Set the global config file name
-	cfgFile = f
-
-	// Call init, this should use the custom config file and global "cfg" should contain the
-	// values
-	initConfig()
+	loadConfig(t, `{"store-options": {"/path/to/store/":{"uncompressed": true}}}`)
 
 	// If everything worked, the options should be set according to the config file created above
 	opt, err := cfg.GetStoreOptionsFor("/path/to/store")
@@ -35,16 +26,7 @@ func TestConfigFile(t *testing.T) {
 }
 
 func TestConfigFileMultipleMatches(t *testing.T) {
-	cfgFileContent := []byte(`{"store-options": {"/path/to/store/":{"uncompressed": true}, "/path/to/store":{"uncompressed": false}}}`)
-	f := filepath.Join(t.TempDir(), "config")
-	require.NoError(t, os.WriteFile(f, cfgFileContent, 0644))
-
-	// Set the global config file name
-	cfgFile = f
-
-	// Call init, this should use the custom config file and global "cfg" should contain the
-	// values
-	initConfig()
+	loadConfig(t, `{"store-options": {"/path/to/store/":{"uncompressed": true}, "/path/to/store":{"uncompressed": false}}}`)
 
 	// We expect this to fail because both "/path/to/store/" and "/path/to/store" matches the
 	// provided location

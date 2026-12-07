@@ -1,38 +1,21 @@
 package main
 
 import (
-	"context"
 	"io"
-	"os"
-	"path/filepath"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
+// Chunks that aren't in an index are deleted, but only with an explicit yes. The
+// prompt offers "N" as the default, so an empty line has to decline rather than
+// fail.
 func TestPruneCommand(t *testing.T) {
-	// Create a blank store
-	store := t.TempDir()
-
-	// Run a "chop" command to populate the store
-	chopCmd := newChopCommand(context.Background())
-	chopCmd.SetArgs([]string{"-s", store, "testdata/blob1.caibx", "testdata/blob1"})
-	_, err := chopCmd.ExecuteC()
-	require.NoError(t, err)
-
-	// Now prune the store. Using a different index that doesn't have the exact same chunks
-	pruneCmd := newPruneCommand(context.Background())
-	pruneCmd.SetArgs([]string{"-s", store, "testdata/blob2.caibx", "--yes"})
-	_, err = pruneCmd.ExecuteC()
-	require.NoError(t, err)
-}
-
-// The prompt offers "N" as the default, so an empty line has to decline
-// rather than fail, and only an explicit yes may delete anything.
-func TestPruneCommandConfirmation(t *testing.T) {
 	for _, test := range []struct {
 		name   string
+		args   []string
 		answer string
 		pruned bool
 	}{
@@ -44,30 +27,29 @@ func TestPruneCommandConfirmation(t *testing.T) {
 		{name: "yes", answer: "y\n", pruned: true},
 		{name: "yes after an unusable answer", answer: "maybe\ny\n", pruned: true},
 		{name: "yes with surrounding space", answer: "  Y  \n", pruned: true},
+		{name: "without asking", args: []string{"--yes"}, pruned: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			store := chopBlob1Into(t)
-			before := countChunks(t, store)
+			// Fill a store with the chunks of one blob, and prune those that
+			// another doesn't have
+			store := t.TempDir()
+			require.NoError(t, runCommand(newChopCommand, "-s", store, "testdata/blob1.caibx", "testdata/blob1"))
+			expected := indexedChunks(t, "testdata/blob1.caibx")
+			if test.pruned {
+				other := indexedChunks(t, "testdata/blob2.caibx")
+				maps.DeleteFunc(expected, func(id string, _ struct{}) bool {
+					_, ok := other[id]
+					return !ok
+				})
+			}
 
 			oldStdin, oldStdout := stdin, stdout
 			t.Cleanup(func() { stdin, stdout = oldStdin, oldStdout })
 			stdin = strings.NewReader(test.answer)
 			stdout = io.Discard
 
-			// blob2 references different chunks, so a prune that goes ahead
-			// empties the store built from blob1.
-			cmd := newPruneCommand(context.Background())
-			cmd.SetArgs([]string{"-s", store, "testdata/blob2.caibx"})
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			_, err := cmd.ExecuteC()
-			require.NoError(t, err)
-
-			if test.pruned {
-				require.Less(t, countChunks(t, store), before)
-			} else {
-				require.Equal(t, before, countChunks(t, store))
-			}
+			require.NoError(t, runCommand(newPruneCommand, append(test.args, "-s", store, "testdata/blob2.caibx")...))
+			require.Equal(t, expected, storedChunks(t, store))
 		})
 	}
 }
@@ -75,35 +57,5 @@ func TestPruneCommandConfirmation(t *testing.T) {
 // An index read from STDIN leaves nothing for the prompt to read, so the
 // command has to say so instead of asking.
 func TestPruneCommandIndexFromStdin(t *testing.T) {
-	cmd := newPruneCommand(context.Background())
-	cmd.SetArgs([]string{"-s", t.TempDir(), "-"})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	_, err := cmd.ExecuteC()
-	require.ErrorContains(t, err, "--yes")
-}
-
-func chopBlob1Into(t *testing.T) string {
-	t.Helper()
-	store := t.TempDir()
-	cmd := newChopCommand(context.Background())
-	cmd.SetArgs([]string{"-s", store, "testdata/blob1.caibx", "testdata/blob1"})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
-	return store
-}
-
-func countChunks(t *testing.T, store string) int {
-	t.Helper()
-	var n int
-	require.NoError(t, filepath.WalkDir(store, func(_ string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() && strings.HasSuffix(d.Name(), ".cacnk") {
-			n++
-		}
-		return nil
-	}))
-	return n
+	require.ErrorContains(t, runCommand(newPruneCommand, "-s", t.TempDir(), "-"), "--yes")
 }

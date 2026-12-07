@@ -12,6 +12,8 @@ func TestVerifyIndexCommand(t *testing.T) {
 	verifyIndex := newVerifyIndexCommand(context.Background())
 	verifyIndex.SetArgs([]string{"testdata/blob1.caibx", "testdata/blob1"})
 	b := new(bytes.Buffer)
+	oldStderr := stderr
+	t.Cleanup(func() { stderr = oldStderr })
 	stderr = b
 	_, err := verifyIndex.ExecuteC()
 	require.NoError(t, err)

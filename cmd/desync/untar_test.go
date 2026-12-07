@@ -5,33 +5,61 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestUntarCommandArchive(t *testing.T) {
-	// Create an output dir to extract into
-	out := t.TempDir()
-
-	// Run "untar" command to unpack an archive
-	cmd := newUntarCommand(context.Background())
-	cmd.SetArgs([]string{"--no-same-owner", "--no-same-permissions", "testdata/tree.catar", out})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+func TestUntarCommand(t *testing.T) {
+	expected := readTree(t, "testdata/tree")
+	for _, test := range []struct {
+		name string
+		args []string
+	}{
+		{"archive", []string{"testdata/tree.catar"}},
+		{"index", []string{"-i", "-s", "testdata/tree.store", "testdata/tree.caidx"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			out := t.TempDir()
+			args := append([]string{"--no-same-owner", "--no-same-permissions"}, test.args...)
+			require.NoError(t, runCommand(newUntarCommand, append(args, out)...))
+			require.Equal(t, expected, readTree(t, out))
+		})
+	}
 }
 
-func TestUntarCommandIndex(t *testing.T) {
-	// Create an output dir to extract into
-	out := t.TempDir()
-
-	// Run "untar" to extract from a caidx index
-	cmd := newUntarCommand(context.Background())
-	cmd.SetArgs([]string{"-s", "testdata/tree.store", "-i", "--no-same-owner", "--no-same-permissions", "testdata/tree.caidx", out})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+// readTree returns what's in a directory, with the content of files and the target
+// of symlinks.
+func readTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	tree := make(map[string]string)
+	require.NoError(t, filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		switch d.Type() {
+		case fs.ModeDir:
+			tree[name] = "directory"
+		case fs.ModeSymlink:
+			target, err := os.Readlink(p)
+			tree[name] = "symlink: " + target
+			return err
+		default:
+			b, err := os.ReadFile(p)
+			tree[name] = "file: " + string(b)
+			return err
+		}
+		return nil
+	}))
+	return tree
 }
 
 // Check that we repair broken chunks in cache
