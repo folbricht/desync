@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -252,6 +253,46 @@ func TestSparseFileReusesStateAndFile(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(expected, readSparseFile(t, sparse)), "unexpected content")
 	require.Equal(t, []ChunkID{index.Chunks[2].ID}, loaded)
+}
+
+// Reads that don't need any chunks work like those of other files.
+func TestSparseFileReadWithoutChunks(t *testing.T) {
+	// The state has a bit for every chunk, 8 of them leave none unused
+	chunk := NewChunk([]byte("12345678"))
+	full := Index{Index: FormatIndex{ChunkSizeMax: 8}}
+	for i := range 8 {
+		full.Chunks = append(full.Chunks, IndexChunk{ID: chunk.ID(), Start: uint64(i) * 8, Size: 8})
+	}
+	empty := Index{Index: FormatIndex{ChunkSizeMax: 8}}
+
+	tests := map[string]struct {
+		index  Index
+		length int
+		offset int64
+		err    error
+	}{
+		"no data at the start":      {index: full, length: 0, offset: 0},
+		"no data at the end":        {index: full, length: 0, offset: 64},
+		"no data past the end":      {index: full, length: 0, offset: 100},
+		"data at the end":           {index: full, length: 1, offset: 64, err: io.EOF},
+		"data of an empty index":    {index: empty, length: 1, offset: 0, err: io.EOF},
+		"no data of an empty index": {index: empty, length: 0, offset: 0},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &TestStore{}
+			require.NoError(t, s.StoreChunk(chunk))
+			sparse, err := NewSparseFile(filepath.Join(t.TempDir(), "sparse"), test.index, s, SparseFileOptions{})
+			require.NoError(t, err)
+			h, err := sparse.Open()
+			require.NoError(t, err)
+			defer h.Close()
+
+			n, err := h.ReadAt(make([]byte, test.length), test.offset)
+			require.Equal(t, test.err, err)
+			require.Zero(t, n)
+		})
+	}
 }
 
 // sparseFileWithNullChunk returns an index of a null chunk between two others,
