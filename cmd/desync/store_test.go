@@ -32,11 +32,7 @@ func TestValidateIndexLocation(t *testing.T) {
 // adaptive limiter. Local stores and stores opened for anything other than
 // transfers, like pruning, are left alone.
 func TestTransferStoreFromLocation(t *testing.T) {
-	var cmdOpt cmdStoreOptions
-	cmd := newTestOptionsCommand(&cmdOpt)
-	cmd.SetArgs([]string{"-n", "-1"})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+	cmdOpt := parseStoreOptions(t, []string{"-n", "-1"}, "{}")
 
 	s, err := transferStoreFromLocation("http://localhost/store/", cmdOpt)
 	require.NoError(t, err)
@@ -56,10 +52,7 @@ func TestTransferStoreFromLocation(t *testing.T) {
 	}
 
 	// Without an adaptive concurrency, nothing is wrapped
-	cmd = newTestOptionsCommand(&cmdOpt)
-	cmd.SetArgs([]string{"-n", "10"})
-	_, err = cmd.ExecuteC()
-	require.NoError(t, err)
+	cmdOpt = parseStoreOptions(t, []string{"-n", "10"}, "{}")
 	s, err = transferStoreFromLocation("http://localhost/store/", cmdOpt)
 	require.NoError(t, err)
 	assert.IsType(t, &desync.RemoteHTTP{}, s)
@@ -68,11 +61,7 @@ func TestTransferStoreFromLocation(t *testing.T) {
 // When an adaptive store raised the number of workers above the concurrency
 // on the command line, remote stores with a fixed concurrency are held to it.
 func TestTransferStoreFromLocationFixedLimit(t *testing.T) {
-	var cmdOpt cmdStoreOptions
-	cmd := newTestOptionsCommand(&cmdOpt)
-	cmd.SetArgs([]string{"-n", "10"})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+	cmdOpt := parseStoreOptions(t, []string{"-n", "10"}, "{}")
 
 	// As many workers as the command line asked for, nothing to limit
 	cmdOpt.workers = 10

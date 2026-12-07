@@ -12,28 +12,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTarCommandArchive(t *testing.T) {
-	// Create an output dir
-	out := t.TempDir()
-	archive := filepath.Join(out, "tree.catar")
-
-	// Run "tar" command to build the catar archive
-	cmd := newTarCommand(context.Background())
-	cmd.SetArgs([]string{archive, "testdata/tree"})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
-}
-
-func TestTarCommandIndex(t *testing.T) {
-	// Create an output dir to function as chunk store and to hold the caidx
-	out := t.TempDir()
-	index := filepath.Join(out, "tree.caidx")
-
-	// Run "tar" command to build a caidx index and store the chunks
-	cmd := newTarCommand(context.Background())
-	cmd.SetArgs([]string{"-s", out, "-i", index, "testdata/tree"})
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+// Archives and indexes have what's in the directory.
+func TestTarCommand(t *testing.T) {
+	expected := readTree(t, "testdata/tree")
+	for _, test := range []struct {
+		name  string
+		index bool
+	}{
+		{"archive", false},
+		{"index", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			file, out := filepath.Join(t.TempDir(), "tree"), t.TempDir()
+			var args []string
+			if test.index {
+				args = []string{"-i", "-s", t.TempDir()}
+			}
+			require.NoError(t, runCommand(newTarCommand, append(args, file, "testdata/tree")...))
+			require.NoError(t, runCommand(newUntarCommand, append(args, "--no-same-owner", file, out)...))
+			require.Equal(t, expected, readTree(t, out))
+		})
+	}
 }
 
 func TestTarCommandIndexSHA256(t *testing.T) {

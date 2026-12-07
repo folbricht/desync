@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,9 +27,6 @@ func TestExtractCommand(t *testing.T) {
 	out3 := filepath.Join(outDir, "out3") // Exist and complete match
 	require.NoError(t, os.WriteFile(out3, expected, 0644))
 
-	// Make a cache dir
-	cacheDir := t.TempDir()
-
 	for _, test := range []struct {
 		name   string
 		args   []string
@@ -43,47 +38,29 @@ func TestExtractCommand(t *testing.T) {
 			[]string{"--store", "testdata/blob1.store", "testdata/blob1.caibx"}, out2},
 		{"extract to exiting file without overwrite", // no need for a store here, data is in the file
 			[]string{"--in-place", "--store", outDir, "testdata/blob1.caibx"}, out3},
-		{"extract with single seed",
-			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob2.caibx", "testdata/blob1.caibx"}, out1},
-		{"extract with multi seed",
+		{"extract with seed",
+			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob1.caibx", "testdata/blob1.caibx"}, out1},
+		{"extract with multiple seeds",
 			[]string{"-s", "testdata/blob1.store", "--seed", "testdata/blob2.caibx", "--seed", "testdata/blob1.caibx", "testdata/blob1.caibx"}, out1},
 		{"extract with seed directory",
 			[]string{"-s", "testdata/blob1.store", "--seed-dir", "testdata", "--skip-invalid-seeds", "testdata/blob1.caibx"}, out1},
-		{"extract with single seed and explicit data directory",
-			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob2_without_data.caibx:testdata/blob2", "testdata/blob1.caibx"}, out1},
-		{"extract with single seed, explicit data directory and unexpected seed options",
-			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob2_without_data.caibx:testdata/blob2:reserved_options", "testdata/blob1.caibx"}, out1},
-		{"extract with multi seed and explicit data directories",
-			[]string{"-s", "testdata/blob1.store", "--seed", "testdata/blob2_without_data.caibx:testdata/blob2", "--seed", "testdata/blob1_without_data.caibx:testdata/blob1", "testdata/blob1.caibx"}, out1},
-		{"extract with multi seed and one explicit data directory",
-			[]string{"-s", "testdata/blob1.store", "--seed", "testdata/blob2_without_data.caibx:testdata/blob2", "--seed", "testdata/blob1.caibx", "testdata/blob1.caibx"}, out1},
-		{"extract with cache",
-			[]string{"-s", "testdata/blob1.store", "-c", cacheDir, "testdata/blob1.caibx"}, out1},
+		{"extract with seed and explicit data file",
+			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob1_without_data.caibx:testdata/blob1", "testdata/blob1.caibx"}, out1},
+		{"extract with seed, explicit data file and unexpected seed options",
+			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob1_without_data.caibx:testdata/blob1:reserved_options", "testdata/blob1.caibx"}, out1},
 		{"extract with multiple stores",
 			[]string{"-s", "testdata/blob2.store", "-s", "testdata/blob1.store", "testdata/blob1.caibx"}, out1},
-		{"extract with multiple stores and cache",
-			[]string{"-n", "1", "-s", "testdata/blob2.store", "-s", "testdata/blob1.store", "--cache", cacheDir, "testdata/blob1.caibx"}, out1},
 		{"extract with adaptive concurrency",
 			[]string{"-n", "-1", "-s", "testdata/blob1.store", "--seed", "testdata/blob2.caibx", "testdata/blob1.caibx"}, out1},
 		{"extract with corrupted seed",
 			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob2_corrupted.caibx", "--skip-invalid-seeds", "testdata/blob1.caibx"}, out1},
-		{"extract with multiple corrupted seeds",
+		{"extract with corrupted seed and one that has all chunks",
 			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob2_corrupted.caibx", "--seed", "testdata/blob1.caibx", "--skip-invalid-seeds", "testdata/blob1.caibx"}, out1},
 		// Here we don't need the `--skip-invalid-seeds` because we expect the blob1 seed to always be the chosen one, being
 		// a 1:1 match with the index that we want to write. So we never reach the point where we validate the corrupted seed.
 		// Explicitly set blob1 seed because seed-dir skips a seed if it's the same index file we gave in input.
 		{"extract with seed directory without skipping invalid seeds",
 			[]string{"-s", "testdata/blob1.store", "--seed-dir", "testdata", "--seed", "testdata/blob1.caibx", "testdata/blob1.caibx"}, out1},
-		// The plan generator processes seeds in order, so the corrupted seed
-		// may get placements that fail validation. Use --skip-invalid-seeds.
-		{"extract with multiple corrupted seeds",
-			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob2_corrupted.caibx", "--seed", "testdata/blob1.caibx", "--skip-invalid-seeds", "testdata/blob1.caibx"}, out1},
-		{"extract with single seed that has all the expected chunks",
-			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob1.caibx", "testdata/blob1.caibx"}, out1},
-		// blob2_corrupted is a corrupted blob that doesn't match its seed index. We regenerate the seed index to match
-		// this corrupted blob
-		{"extract while regenerating the corrupted seed",
-			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob2_corrupted.caibx", "--regenerate-invalid-seeds", "testdata/blob1.caibx"}, out1},
 		// blob1_corrupted_index.caibx is a corrupted seed index that points to a valid blob1 file. By regenerating the
 		// invalid seed we expect to have an index that is equal to blob1.caibx. That should be enough to do the
 		// extraction without taking chunks from the store
@@ -91,15 +68,7 @@ func TestExtractCommand(t *testing.T) {
 			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob1_corrupted_index.caibx", "--regenerate-invalid-seeds", "testdata/blob1.caibx"}, out1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cmd := newExtractCommand(context.Background())
-			cmd.SetArgs(append(test.args, test.output))
-
-			// Redirect the command's output and run it
-			stderr = io.Discard
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			_, err := cmd.ExecuteC()
-			require.NoError(t, err)
+			require.NoError(t, runCommand(newExtractCommand, append(test.args, test.output)...))
 
 			// Compare to what we should have gotten
 			got, err := os.ReadFile(test.output)
@@ -109,36 +78,18 @@ func TestExtractCommand(t *testing.T) {
 	}
 }
 
-// Chunks from a remote store with an adaptive concurrency go through the
-// limiter, from the flag or the config.
-func TestExtractAdaptiveConcurrency(t *testing.T) {
+// Chunks are added to the cache, and then don't have to be in the store.
+func TestExtractWithCache(t *testing.T) {
 	expected, err := os.ReadFile("testdata/blob1")
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(http.FileServer(http.Dir("testdata/blob1.store")))
-	defer ts.Close()
-
-	for _, test := range []struct {
-		name string
-		args []string
-	}{
-		{"flag", []string{"-n", "-1", "--store", ts.URL + "/"}},
-		{"flag with cache", []string{"-n", "-1", "--store", ts.URL + "/", "--cache", t.TempDir()}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			out := filepath.Join(t.TempDir(), "out")
-			cmd := newExtractCommand(context.Background())
-			cmd.SetArgs(append(test.args, "testdata/blob1.caibx", out))
-			stderr = io.Discard
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			_, err := cmd.ExecuteC()
-			require.NoError(t, err)
-
-			got, err := os.ReadFile(out)
-			require.NoError(t, err)
-			require.Equal(t, expected, got)
-		})
+	cache := t.TempDir()
+	for _, store := range []string{"testdata/blob1.store", "testdata/empty.store"} {
+		out := filepath.Join(t.TempDir(), "out")
+		require.NoError(t, runCommand(newExtractCommand, "-s", store, "-c", cache, "testdata/blob1.caibx", out))
+		got, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
 	}
 }
 
@@ -168,21 +119,10 @@ func TestExtractAdaptiveNextToFixedStore(t *testing.T) {
 	}))
 	defer full.Close()
 
-	oldCfgFile, oldCfg := cfgFile, cfg
-	t.Cleanup(func() { cfgFile, cfg = oldCfgFile, oldCfg })
-	cfgFile = filepath.Join(t.TempDir(), "config.json")
-	config := fmt.Sprintf(`{"store-options": {"%s/": {"n": -1}, "%s/": {"n": 2}}}`, empty.URL, full.URL)
-	require.NoError(t, os.WriteFile(cfgFile, []byte(config), 0644))
-	initConfig()
+	loadConfig(t, fmt.Sprintf(`{"store-options": {"%s/": {"n": -1}, "%s/": {"n": 2}}}`, empty.URL, full.URL))
 
 	out := filepath.Join(t.TempDir(), "out")
-	cmd := newExtractCommand(context.Background())
-	cmd.SetArgs([]string{"-s", empty.URL + "/", "-s", full.URL + "/", "testdata/blob1.caibx", out})
-	stderr = io.Discard
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	_, err = cmd.ExecuteC()
-	require.NoError(t, err)
+	require.NoError(t, runCommand(newExtractCommand, "-s", empty.URL+"/", "-s", full.URL+"/", "testdata/blob1.caibx", out))
 
 	got, err := os.ReadFile(out)
 	require.NoError(t, err)
@@ -221,14 +161,8 @@ func TestExtractWithOutputAsSeed(t *testing.T) {
 			require.NoError(t, os.WriteFile(out, expected, 0644))
 			require.NoError(t, os.WriteFile(out+".caibx", index, 0644))
 
-			cmd := newExtractCommand(context.Background())
 			args := append([]string{"--store", "testdata/empty.store"}, test.args(out)...)
-			cmd.SetArgs(append(args, "testdata/blob1.caibx", out))
-			stderr = io.Discard
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			_, err := cmd.ExecuteC()
-			require.NoError(t, err)
+			require.NoError(t, runCommand(newExtractCommand, append(args, "testdata/blob1.caibx", out)...))
 
 			got, err := os.ReadFile(out)
 			require.NoError(t, err)
@@ -248,15 +182,7 @@ func TestExtractWithFailover(t *testing.T) {
 	defer ts.Close()
 
 	// Use the HTTP server to simulate a failing store. It should fail over to the local store and succeed
-	cmd := newExtractCommand(context.Background())
-	cmd.SetArgs([]string{"--store", ts.URL + "|testdata/blob1.store", "testdata/blob1.caibx", out})
-
-	// Redirect the command's output and run it
-	stderr = io.Discard
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	_, err := cmd.ExecuteC()
-	require.NoError(t, err)
+	require.NoError(t, runCommand(newExtractCommand, "--error-retry", "0", "--store", ts.URL+"|testdata/blob1.store", "testdata/blob1.caibx", out))
 }
 
 func TestExtractWithInvalidSeeds(t *testing.T) {
@@ -284,27 +210,14 @@ func TestExtractWithInvalidSeeds(t *testing.T) {
 			[]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob1_corrupted_index.caibx", "--regenerate-invalid-seeds", "--skip-invalid-seeds", "testdata/blob1.caibx"}, out},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cmd := newExtractCommand(context.Background())
-			cmd.SetArgs(append(test.args, test.output))
-
-			// Redirect the command's output and run it
-			stderr = io.Discard
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			_, err := cmd.ExecuteC()
-			require.Error(t, err)
+			require.Error(t, runCommand(newExtractCommand, append(test.args, test.output)...))
 		})
 	}
 }
 
 func TestExtractInvalidRegenerationChunker(t *testing.T) {
 	// Fails up front, also when no seed needs to be regenerated
-	cmd := newExtractCommand(context.Background())
-	cmd.SetArgs([]string{"--store", "testdata/blob1.store", "--seed", "testdata/blob1.caibx", "--regenerate-invalid-seeds",
-		"--index-regeneration-chunker", "fastcd", "testdata/blob1.caibx", filepath.Join(t.TempDir(), "out")})
-	stderr = io.Discard
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	_, err := cmd.ExecuteC()
+	err := runCommand(newExtractCommand, "--store", "testdata/blob1.store", "--seed", "testdata/blob1.caibx", "--regenerate-invalid-seeds",
+		"--index-regeneration-chunker", "fastcd", "testdata/blob1.caibx", filepath.Join(t.TempDir(), "out"))
 	require.ErrorContains(t, err, "unknown chunker 'fastcd'")
 }

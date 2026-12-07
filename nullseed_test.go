@@ -16,8 +16,6 @@ import (
 // committed to disk yet. The null seed is expected to fall back to writing
 // zeros.
 func TestNullChunkSectionCloneFallback(t *testing.T) {
-	defer func() { cloneRange = CloneRange }()
-
 	const blocksize = 4096
 	length := uint64(3*blocksize + 100)
 	dir := t.TempDir()
@@ -33,9 +31,9 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 	}
 
 	t.Run("copies zeros when cloning fails", func(t *testing.T) {
-		cloneRange = func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			return errors.New("simulated clone failure")
-		}
+		})
 		dstName := filepath.Join(dir, "out1")
 		require.NoError(t, os.WriteFile(dstName, bytes.Repeat([]byte{0xff}, int(length)), 0644))
 		dst, err := os.OpenFile(dstName, os.O_RDWR, 0)
@@ -56,10 +54,10 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 		// A new or truncated file reads as zeros already, nothing is cloned
 		// or copied into it even though cloning works
 		var cloneCalls int
-		cloneRange = func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			cloneCalls++
 			return nil
-		}
+		})
 		dstName := filepath.Join(dir, "out2")
 		dst, err := os.Create(dstName)
 		require.NoError(t, err)
@@ -79,10 +77,10 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 
 	t.Run("section smaller than a block writes only within its range", func(t *testing.T) {
 		var cloneCalls int
-		cloneRange = func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			cloneCalls++
 			return nil
-		}
+		})
 		const bigBlock = 131072
 		from, sectionLen := uint64(1000), uint64(5000)
 		fileLen := uint64(3 * bigBlock)
@@ -108,7 +106,7 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 
 	t.Run("copies remainder when cloning fails mid-section", func(t *testing.T) {
 		var calls int
-		cloneRange = func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+		stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 			calls++
 			if calls > 1 {
 				return errors.New("simulated clone failure")
@@ -116,7 +114,7 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 			// Write the zeros a real clone would have produced
 			_, err := dst.WriteAt(make([]byte, srcLength), int64(dstOffset))
 			return err
-		}
+		})
 		dstName := filepath.Join(dir, "out3")
 		require.NoError(t, os.WriteFile(dstName, bytes.Repeat([]byte{0xff}, int(length)), 0644))
 		dst, err := os.OpenFile(dstName, os.O_RDWR, 0)
@@ -137,8 +135,6 @@ func TestNullChunkSectionCloneFallback(t *testing.T) {
 // A run of zeros is cloned in pieces as large as the blockfile, with the
 // last piece shorter, rather than one block at a time.
 func TestNullChunkSectionClonesLargePieces(t *testing.T) {
-	defer func() { cloneRange = CloneRange }()
-
 	const (
 		blocksize = 4096
 		blockLen  = 4 * blocksize
@@ -150,12 +146,12 @@ func TestNullChunkSectionClonesLargePieces(t *testing.T) {
 
 	type call struct{ srcOffset, length, dstOffset uint64 }
 	var calls []call
-	cloneRange = func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
+	stubCloneRange(t, func(dst, src *os.File, srcOffset, srcLength, dstOffset uint64) error {
 		calls = append(calls, call{srcOffset, srcLength, dstOffset})
 		// Write the zeros a real clone would have produced
 		_, err := dst.WriteAt(make([]byte, srcLength), int64(dstOffset))
 		return err
-	}
+	})
 
 	// Starts 100 bytes into the first block and covers 9 full blocks after it
 	from := uint64(100)

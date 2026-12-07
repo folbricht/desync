@@ -84,10 +84,6 @@ func TestHTTPHandlerCompression(t *testing.T) {
 	chunkIn := NewChunk(dataIn)
 	id := chunkIn.ID()
 
-	// Try to get compressed chunks from a store that only serves uncompressed chunks
-	_, err = invalidStore.GetChunk(id)
-	require.Error(t, err, "expected failure trying to get compressed chunks from uncompressed http store")
-
 	err = coStore.StoreChunk(chunkIn)
 	require.NoError(t, err)
 
@@ -108,6 +104,10 @@ func TestHTTPHandlerCompression(t *testing.T) {
 	// Try to get the uncompressed chunk
 	_, err = unStore.GetChunk(id)
 	require.NoError(t, err)
+
+	// Try to get compressed chunks from a store that only serves uncompressed chunks
+	_, err = invalidStore.GetChunk(id)
+	require.Error(t, err, "expected failure trying to get compressed chunks from uncompressed http store")
 }
 
 func TestHTTPHandlerEncryption(t *testing.T) {

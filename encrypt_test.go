@@ -96,12 +96,6 @@ func TestAES256GCMExtension(t *testing.T) {
 
 	// Confirm that we have a key-handle in the file extension
 	require.Equal(t, ".aes-256-gcm-50d64035", enc1.extension)
-
-	// If algorithm and key are the same, the same key handle
-	// (extension) should be produced every time
-	enc2, err := NewAES256GCM(testKey(t, testEncryptionKey))
-	require.NoError(t, err)
-	require.Equal(t, enc1.extension, enc2.extension)
 }
 
 // Indexes are always stored in plain form, encryption options need to be

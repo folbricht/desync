@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -49,7 +50,11 @@ func TestFailoverSimple(t *testing.T) {
 	require.Equal(t, 2, g.active)
 }
 
-func TestFailoverMutliple(t *testing.T) {
+func TestFailoverMultiple(t *testing.T) {
+	synctest.Test(t, testFailoverMultiple)
+}
+
+func testFailoverMultiple(t *testing.T) {
 	// Create two stores, one that fails when x is 1 and the other fails when x is 0.
 	//
 	// mu holds x still for the duration of a whole GetChunk call. The group

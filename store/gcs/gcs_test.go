@@ -20,7 +20,7 @@ func TestNormalizeGCPrefix(t *testing.T) {
 		"paths with no slashes":                   {"path1/path2", "path1/path2/"},
 		"paths with leading slash":                {"/path1/path2", "path1/path2/"},
 		"paths with trailing slash":               {"path1/path2/", "path1/path2/"},
-		"paths with leading and trailing slashes": {"path1/path2/", "path1/path2/"},
+		"paths with leading and trailing slashes": {"/path1/path2/", "path1/path2/"},
 	}
 
 	for name, test := range tests {

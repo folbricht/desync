@@ -9,62 +9,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPreallocateNewFile(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "new")
+// Data in a file is kept as it's resized, and anything added to it reads as zeros.
+func TestPreallocate(t *testing.T) {
+	tests := map[string]struct {
+		exists  bool
+		size    int // if it exists
+		newSize int
+	}{
+		"new":       {newSize: 2 * 1024 * 1024},
+		"new empty": {newSize: 0},
+		"grow":      {exists: true, size: 4096, newSize: 64 * 1024},
+		"shrink":    {exists: true, size: 64 * 1024, newSize: 4096},
+		"same size": {exists: true, size: 4096, newSize: 4096},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "file")
+			data := bytes.Repeat([]byte{0xab}, test.size)
+			if test.exists {
+				require.NoError(t, os.WriteFile(file, data, 0666))
+			}
+			require.NoError(t, preallocateFile(file, int64(test.newSize)))
 
-	require.NoError(t, preallocateFile(name, 2*1024*1024))
-
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.Len(t, b, 2*1024*1024)
-	require.Equal(t, make([]byte, 2*1024*1024), b)
-}
-
-func TestPreallocateGrowExistingFile(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "grow")
-	data := bytes.Repeat([]byte{0xab}, 4096)
-	require.NoError(t, os.WriteFile(name, data, 0666))
-
-	require.NoError(t, preallocateFile(name, 64*1024))
-
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.Len(t, b, 64*1024)
-	// The original content must be preserved and the new region read as zeros
-	require.Equal(t, data, b[:len(data)])
-	require.Equal(t, make([]byte, 64*1024-len(data)), b[len(data):])
-}
-
-func TestPreallocateShrinkExistingFile(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "shrink")
-	data := bytes.Repeat([]byte{0xab}, 64*1024)
-	require.NoError(t, os.WriteFile(name, data, 0666))
-
-	require.NoError(t, preallocateFile(name, 4096))
-
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.Equal(t, data[:4096], b)
-}
-
-func TestPreallocateSameSize(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "same")
-	data := bytes.Repeat([]byte{0xab}, 4096)
-	require.NoError(t, os.WriteFile(name, data, 0666))
-
-	require.NoError(t, preallocateFile(name, int64(len(data))))
-
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.Equal(t, data, b)
-}
-
-func TestPreallocateEmptyFile(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "empty")
-
-	require.NoError(t, preallocateFile(name, 0))
-
-	info, err := os.Stat(name)
-	require.NoError(t, err)
-	require.Zero(t, info.Size())
+			expected := make([]byte, test.newSize)
+			copy(expected, data)
+			got, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		})
+	}
 }

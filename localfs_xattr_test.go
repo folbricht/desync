@@ -94,6 +94,12 @@ func TestCreateFileNoSameXattrs(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(dir, "f"))
 	require.NoError(t, err)
 	assert.Equal(t, "content", string(b))
+
+	names, err := xattr.List(filepath.Join(dir, "f"))
+	if !xattrUnsupported(err) {
+		require.NoError(t, err)
+		assert.NotContains(t, names, "user.test")
+	}
 }
 
 // TestXattrWriteError checks that an unsupported filesystem is named as the

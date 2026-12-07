@@ -9,80 +9,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLocalStoreCompressed(t *testing.T) {
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store, StoreOptions{})
-	require.NoError(t, err)
-
-	// Make up some data and store it
+// Chunks can be read back, and are compressed and encrypted (in that order) in the
+// files of the store.
+func TestLocalStoreRoundTrip(t *testing.T) {
 	dataIn := []byte("some data")
-
-	chunkIn := NewChunk(dataIn)
-	id := chunkIn.ID()
-
-	// Store the chunk
-	err = s.StoreChunk(chunkIn)
+	dec, err := NewXChaCha20Poly1305(testKey(t, testEncryptionKey))
 	require.NoError(t, err)
 
-	// Check it's in the store
-	hasChunk, err := s.HasChunk(id)
-	require.NoError(t, err)
-	require.True(t, hasChunk, "chunk not found in store")
+	tests := map[string]struct {
+		opt    StoreOptions
+		decode func([]byte) ([]byte, error) // data in the file
+	}{
+		"compressed": {
+			StoreOptions{},
+			func(b []byte) ([]byte, error) { return Decompress(nil, b) },
+		},
+		"uncompressed": {
+			StoreOptions{Uncompressed: true},
+			func(b []byte) ([]byte, error) { return b, nil },
+		},
+		"compressed and encrypted": {
+			StoreOptions{Encryption: true, EncryptionKey: testEncryptionKey},
+			func(b []byte) ([]byte, error) {
+				b, err := dec.fromStorage(b)
+				if err != nil {
+					return nil, err
+				}
+				return Decompress(nil, b)
+			},
+		},
+		"encrypted": {
+			StoreOptions{Uncompressed: true, Encryption: true, EncryptionKey: testEncryptionKey},
+			dec.fromStorage,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			s, err := NewLocalStore(t.TempDir(), test.opt)
+			require.NoError(t, err)
+			chunkIn := NewChunk(dataIn)
+			id := chunkIn.ID()
+			require.NoError(t, s.StoreChunk(chunkIn))
 
-	// Pull the data the "official" way
-	chunkOut, err := s.GetChunk(id)
-	require.NoError(t, err)
+			hasChunk, err := s.HasChunk(id)
+			require.NoError(t, err)
+			require.True(t, hasChunk, "chunk not found in store")
 
-	dataOut, err := chunkOut.Data()
-	require.NoError(t, err)
+			chunkOut, err := s.GetChunk(id)
+			require.NoError(t, err)
+			dataOut, err := chunkOut.Data()
+			require.NoError(t, err)
+			require.Equal(t, dataIn, dataOut)
 
-	// Compare the data that went in with what came out
-	require.Equal(t, dataIn, dataOut)
-
-	// Now let's look at the file in the store directly to make sure it's compressed
-	_, name := s.nameFromID(id)
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.NotEqual(t, dataIn, b, "chunk is not compressed")
-}
-
-func TestLocalStoreUncompressed(t *testing.T) {
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store, StoreOptions{Uncompressed: true})
-	require.NoError(t, err)
-
-	// Make up some data and store it
-	dataIn := []byte("some data")
-
-	chunkIn := NewChunk(dataIn)
-	id := chunkIn.ID()
-
-	err = s.StoreChunk(chunkIn)
-	require.NoError(t, err)
-
-	// Check it's in the store
-	hasChunk, err := s.HasChunk(id)
-	require.NoError(t, err)
-	require.True(t, hasChunk, "chunk not found in store")
-
-	// Pull the data the "official" way
-	chunkOut, err := s.GetChunk(id)
-	require.NoError(t, err)
-
-	dataOut, err := chunkOut.Data()
-	require.NoError(t, err)
-
-	// Compare the data that went in with what came out
-	require.Equal(t, dataIn, dataOut)
-
-	// Now let's look at the file in the store directly to make sure it's uncompressed
-	_, name := s.nameFromID(id)
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-
-	require.Equal(t, dataIn, b, "chunk is compressed")
+			// Look at the file in the store directly
+			_, name := s.nameFromID(id)
+			b, err := os.ReadFile(name)
+			require.NoError(t, err)
+			decoded, err := test.decode(b)
+			require.NoError(t, err)
+			require.Equal(t, dataIn, decoded)
+		})
+	}
 }
 
 func TestLocalStoreErrorHandling(t *testing.T) {
@@ -122,13 +109,9 @@ func TestLocalStoreErrorHandling(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = s.GetChunk(idInvalid)
-	if _, ok := err.(ChunkInvalid); !ok {
-		t.Fatal(err)
-	}
+	require.IsType(t, ChunkInvalid{}, err)
 	_, err = s.GetChunk(idBlank)
-	if _, ok := err.(ChunkInvalid); !ok {
-		t.Fatal(err)
-	}
+	require.IsType(t, ChunkInvalid{}, err)
 
 	// Run the verify with repair enabled which should get rid of the invalid and blank chunks
 	err = s.Verify(context.Background(), 1, true, io.Discard)
@@ -139,13 +122,9 @@ func TestLocalStoreErrorHandling(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = s.GetChunk(idInvalid)
-	if _, ok := err.(ChunkMissing); !ok {
-		t.Fatal(err)
-	}
+	require.IsType(t, ChunkMissing{}, err)
 	_, err = s.GetChunk(idBlank)
-	if _, ok := err.(ChunkMissing); !ok {
-		t.Fatal(err)
-	}
+	require.IsType(t, ChunkMissing{}, err)
 }
 
 // A read failure that isn't "file does not exist" must be reported to the
@@ -167,106 +146,6 @@ func TestLocalStoreGetChunkReadError(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorAs(t, err, &ChunkMissing{})
 	require.NotErrorAs(t, err, &ChunkInvalid{})
-}
-
-func TestLocalStoreUncompressedEncrypted(t *testing.T) {
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store,
-		StoreOptions{
-			Uncompressed:  true,
-			Encryption:    true,
-			EncryptionKey: testEncryptionKey,
-		},
-	)
-	require.NoError(t, err)
-
-	// Make up some data and store it
-	dataIn := []byte("some data")
-
-	chunkIn := NewChunk(dataIn)
-	id := chunkIn.ID()
-
-	err = s.StoreChunk(chunkIn)
-	require.NoError(t, err)
-
-	// Check it's in the store
-	hasChunk, err := s.HasChunk(id)
-	require.NoError(t, err)
-	require.True(t, hasChunk, "chunk not found in store")
-
-	// Pull the data the "official" way
-	chunkOut, err := s.GetChunk(id)
-	require.NoError(t, err)
-
-	dataOut, err := chunkOut.Data()
-	require.NoError(t, err)
-
-	// Compare the data that went in with what came out
-	require.Equal(t, dataIn, dataOut)
-
-	// Now let's look at the file in the store directly to make sure it's actually
-	// encrypted, meaning it should not match the plain (uncompressed) text
-	_, name := s.nameFromID(id)
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-	require.NotEqual(t, dataIn, b, "chunk is not encrypted")
-}
-
-func TestLocalStoreCompressedEncrypted(t *testing.T) {
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store,
-		StoreOptions{
-			Uncompressed:  false,
-			Encryption:    true,
-			EncryptionKey: testEncryptionKey,
-		},
-	)
-	require.NoError(t, err)
-
-	// Make up some data and store it
-	dataIn := []byte("some data")
-
-	chunkIn := NewChunk(dataIn)
-	id := chunkIn.ID()
-
-	err = s.StoreChunk(chunkIn)
-	require.NoError(t, err)
-
-	// Check it's in the store
-	hasChunk, err := s.HasChunk(id)
-	require.NoError(t, err)
-	require.True(t, hasChunk, "chunk not found in store")
-
-	// Pull the data the "official" way
-	chunkOut, err := s.GetChunk(id)
-	require.NoError(t, err)
-
-	dataOut, err := chunkOut.Data()
-	require.NoError(t, err)
-
-	// Compare the data that went in with what came out
-	require.Equal(t, dataIn, dataOut)
-
-	// Now let's look at the file in the store directly and confirm it is
-	// compressed and encrypted (in that order!).
-	_, name := s.nameFromID(id)
-	b, err := os.ReadFile(name)
-	require.NoError(t, err)
-
-	// First decrypt it, using the correct key
-	dec, err := NewXChaCha20Poly1305(testKey(t, testEncryptionKey))
-	require.NoError(t, err)
-	decrypted, err := dec.fromStorage(b)
-	require.NoError(t, err)
-
-	// Now decompress
-	decompressed, err := Decompress(nil, decrypted)
-	require.NoError(t, err)
-
-	// And it should match the original content
-	require.Equal(t, dataIn, decompressed)
 }
 
 func TestLocalStoreKeyMismatch(t *testing.T) {
