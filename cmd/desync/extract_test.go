@@ -277,7 +277,7 @@ func TestExtractWithInvalidSeeds(t *testing.T) {
 		{"extract with multiple corrupted seeds",
 			[]string{"--store", "testdata/empty.store", "--seed", "testdata/blob2_corrupted.caibx", "--seed", "testdata/blob1.caibx", "testdata/blob2.caibx"}, out},
 		{"extract with corrupted blob1 seed and a valid seed",
-			[]string{"--store", "testdata/blob2.store", "--seed", "testdata/blob1_corrupted_index.caibx", "--seed", "testdata/blob1.caibx", "testdata/blob2.caibx"}, out},
+			[]string{"--store", "testdata/blob2.store", "--seed", "testdata/blob1.caibx", "--seed", "testdata/blob2.caibx:testdata/blob1", "testdata/blob2.caibx"}, out},
 		{"extract with corrupted blob1 seed",
 			[]string{"--store", "testdata/blob2.store", "--seed", "testdata/blob1_corrupted_index.caibx", "testdata/blob2.caibx"}, out},
 		{"extract with both --regenerate-invalid-seed and --skip-invalid-seeds",
