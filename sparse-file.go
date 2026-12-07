@@ -26,12 +26,14 @@ type SparseFileOptions struct {
 	// Optional, save the state of the sparse file on exit or SIGHUP. The state file
 	// contains information which chunks from the index have been read and are
 	// populated in the sparse file. If the state and sparse file exist and match,
-	// the sparse file is used as is (not re-populated).
+	// the sparse file is used as is (not re-populated). If they don't match, the state
+	// is replaced with one that has no chunks.
 	StateSaveFile string
 
 	// Optional, load all chunks that are marked as read in this state file. It is used
 	// to pre-populate a new sparse file if the sparse file or the save state file aren't
 	// present or don't match the index. SaveStateFile and StateInitFile can be the same.
+	// In that case, the chunks to load are only kept if the state is saved at the end.
 	StateInitFile string
 
 	// Optional, number of goroutines to preload chunks from StateInitFile.
@@ -147,12 +149,22 @@ func (sf *SparseFile) WriteState() error {
 	if sf.opt.StateSaveFile == "" {
 		return nil
 	}
-	f, err := os.Create(sf.opt.StateSaveFile)
+
+	// Write over an existing state rather than truncating it first. It's not
+	// possible to start from an empty one, if this were to fail.
+	f, err := os.OpenFile(sf.opt.StateSaveFile, os.O_WRONLY|os.O_CREATE, 0666)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return sf.loader.writeState(f)
+	if err := sf.loader.writeState(f); err != nil {
+		return err
+	}
+	size, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	return f.Truncate(size)
 }
 
 // ReadAt reads from the sparse file. All accessed ranges are first written
@@ -268,19 +280,23 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 		return nil
 	}
 
+	b, err := l.chunkData(c.ID)
+	if err != nil {
+		return err
+	}
+
 	f, err := os.OpenFile(l.name, os.O_RDWR, 0666)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	if c.ID == l.nullChunk.ID {
-		err = l.writeNullChunk(f, int64(c.Start))
-	} else {
-		err = l.writeChunk(f, c.IndexChunk)
-	}
-	if err != nil {
-		return err
+	// Null chunks are only written if there's something else in their place, so
+	// that a new file remains sparse.
+	if c.ID != l.nullChunk.ID || !hasDataAt(f, b, int64(c.Start)) {
+		if _, err := f.WriteAt(b, int64(c.Start)); err != nil {
+			return err
+		}
 	}
 
 	l.mu.Lock()
@@ -289,29 +305,23 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 	return nil
 }
 
-// writeChunk gets a chunk from the store and writes it to the file.
-func (l *sparseFileLoader) writeChunk(f *os.File, c IndexChunk) error {
-	chunk, err := l.s.GetChunk(c.ID)
-	if err != nil {
-		return err
+// chunkData returns the data of a chunk, from the store unless it's a null chunk.
+func (l *sparseFileLoader) chunkData(id ChunkID) ([]byte, error) {
+	if id == l.nullChunk.ID {
+		return l.nullChunk.Data, nil
 	}
-	b, err := chunk.Data()
+	chunk, err := l.s.GetChunk(id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = f.WriteAt(b, int64(c.Start))
-	return err
+	return chunk.Data()
 }
 
-// writeNullChunk makes sure the file has a null chunk at the offset. It's only
-// written if there's something else, so that a new file remains sparse.
-func (l *sparseFileLoader) writeNullChunk(f *os.File, offset int64) error {
-	b := make([]byte, len(l.nullChunk.Data))
-	if _, err := f.ReadAt(b, offset); err == nil && bytes.Equal(b, l.nullChunk.Data) {
-		return nil
-	}
-	_, err := f.WriteAt(l.nullChunk.Data, offset)
-	return err
+// hasDataAt returns true if the file contains the data at the offset.
+func hasDataAt(f *os.File, data []byte, offset int64) bool {
+	b := make([]byte, len(data))
+	_, err := f.ReadAt(b, offset)
+	return err == nil && bytes.Equal(b, data)
 }
 
 // writeState saves the current internal state about which chunks have

@@ -126,8 +126,14 @@ func MountIndex(ctx context.Context, idx Index, ifs MountFS, path string, s Stor
 	if err != nil {
 		return err
 	}
+	unmounted := make(chan struct{})
+	defer close(unmounted)
 	go func() { // Unmount the server when the context expires
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-unmounted:
+			return
+		}
 		if err := ifs.Close(); err != nil {
 			fmt.Fprintln(os.Stderr, "error during unmount:", err)
 		}
@@ -136,5 +142,7 @@ func MountIndex(ctx context.Context, idx Index, ifs MountFS, path string, s Stor
 		}
 	}()
 	server.Wait()
-	return nil
+
+	// It may have been unmounted by something else
+	return ifs.Close()
 }

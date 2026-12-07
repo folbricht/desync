@@ -217,6 +217,11 @@ func TestSparseFileIgnoresUnknownData(t *testing.T) {
 
 			sparse, err := NewSparseFile(sparseFile, index, s, opt)
 			require.NoError(t, err)
+			if test.state != nil {
+				state, err := os.ReadFile(opt.StateSaveFile)
+				require.NoError(t, err)
+				require.Equal(t, []byte{0}, state, "state")
+			}
 			require.True(t, bytes.Equal(expected, readSparseFile(t, sparse)), "unexpected content")
 		})
 	}
