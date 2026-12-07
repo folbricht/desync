@@ -83,8 +83,12 @@ func NewSparseFile(name string, idx Index, s Store, opt SparseFileOptions) (*Spa
 		}
 	}
 
-	// Create the new file at full size, that was we can skip loading null-chunks,
-	// this should be a NOP if the file matches the index size already.
+	// Start with a blank file at full size, that way we can skip loading
+	// null-chunks. Without a state it's not known what an existing file
+	// contains, so anything in it is dropped first.
+	if err = f.Truncate(0); err != nil {
+		return nil, err
+	}
 	if err = f.Truncate(idx.Length()); err != nil {
 		return nil, err
 	}
