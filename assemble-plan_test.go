@@ -682,6 +682,23 @@ func TestFileSeedValidation(t *testing.T) {
 		require.Equal(t, []Seed{seed}, seedErr.Seeds)
 	})
 
+	t.Run("missing seed file", func(t *testing.T) {
+		// Two seeds use the same file, with one of the chunks each
+		seedFile := filepath.Join(t.TempDir(), "seed")
+		var seeds []Seed
+		for i := range seedIndex.Chunks {
+			seed, err := NewFileSeed("target", seedFile, Index{Chunks: seedIndex.Chunks[i : i+1]}, IndexRegenerationSettings{})
+			require.NoError(t, err)
+			seeds = append(seeds, seed)
+		}
+		plan := newPlan("target", targetIndex, nil, planWithSeeds(seeds))
+
+		err := plan.Validate(NullProgressBar{})
+		var seedErr SeedInvalid
+		require.ErrorAs(t, err, &seedErr)
+		require.ElementsMatch(t, seeds, seedErr.Seeds)
+	})
+
 	t.Run("stale in-place seed chunk at its position", func(t *testing.T) {
 		// The in-place seed claims [1][2] but the file only holds chunk 1.
 		// Chunk 1 is skipped after hashing it. The seed is out of date for

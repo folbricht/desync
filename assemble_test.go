@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	mrand "math/rand/v2"
 	"os"
@@ -110,210 +112,350 @@ func TestExtract(t *testing.T) {
 	}
 }
 
-func TestSeed(t *testing.T) {
-	// Prepare different types of data slices that'll be used to assemble target
-	// and seed files with varying amount of duplication
-	data1, err := os.ReadFile("testdata/chunker.input")
-	require.NoError(t, err)
-	null := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand1 := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand.Read(rand1)
-	rand2 := make([]byte, 4*chunkers.DefaultChunkSizeMax)
-	rand.Read(rand2)
+// Every chunk that's in a file seed, or that is a null chunk, has to come from
+// there. The store only has the rest of them, each used once in the target, so
+// it fails if anything else is read from it.
+func TestAssembleFileSeeds(t *testing.T) {
+	chunks := randomChunks(1024, 768, 512, 896, 640, 1152)
+	a, b, c, d, e, f := chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5]
+	null := filledChunk(1152, 0) // null chunks have the max size
+	many := randomChunks(slices.Repeat([]int{64}, 250)...)
 
-	// Setup a temporary store
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store, StoreOptions{})
-	require.NoError(t, err)
-
-	// Define tests with files with different content, by building files out
-	// of sets of byte slices to create duplication or not between the target and
-	// its seeds
 	tests := map[string]struct {
-		target [][]byte
-		seeds  [][][]byte
+		target []testChunk
+		seeds  [][]testChunk
+		store  []testChunk
 	}{
-		"extract without seed": {
-			target: [][]byte{rand1, rand2},
-			seeds:  nil},
-		"extract all null file": {
-			target: [][]byte{null, null, null, null, null},
-			seeds:  nil},
-		"extract repetitive file": {
-			target: [][]byte{data1, data1, data1, data1, data1},
-			seeds:  nil},
-		"extract with single file seed": {
-			target: [][]byte{data1, null, null, rand1, null},
-			seeds: [][][]byte{
-				{data1, null, rand2, rand2, data1},
-			},
+		"all from one seed": {
+			target: []testChunk{a, b, c},
+			seeds:  [][]testChunk{{d, c, a, b}},
 		},
-		"extract with multiple file seeds": {
-			target: [][]byte{null, null, rand1, null, data1},
-			seeds: [][][]byte{
-				{rand2, null, rand2, rand2, data1},
-				{data1, null, rand2, rand2, data1},
-				{rand2},
-			},
+		"identical seed": {
+			target: []testChunk{a, b, c, d},
+			seeds:  [][]testChunk{{a, b, c, d}},
 		},
-		"extract with identical file seed": {
-			target: [][]byte{data1, null, rand1, null, data1},
-			seeds: [][][]byte{
-				{data1, null, rand1, null, data1},
-			},
+		"seed and store": {
+			target: []testChunk{a, d, b, e},
+			seeds:  [][]testChunk{{b, a}},
+			store:  []testChunk{d, e},
+		},
+		"several seeds": {
+			target: []testChunk{a, b, c, d, e, f},
+			seeds:  [][]testChunk{{c, d}, {f, a, b}, {d}},
+			store:  []testChunk{e},
+		},
+		"repeated chunks": {
+			target: []testChunk{a, b, a, b, b, c},
+			seeds:  [][]testChunk{{b, a}},
+			store:  []testChunk{c},
+		},
+		"null chunks": {
+			target: []testChunk{null, null, a, null, b, null},
+			seeds:  [][]testChunk{{null, b}},
+			store:  []testChunk{a},
+		},
+		"null chunks without seed": {
+			target: []testChunk{null, a, null, null},
+			store:  []testChunk{a},
+		},
+		"sequence over the limit": { // a match is at most 100 chunks long
+			target: many,
+			seeds:  [][]testChunk{many},
+		},
+		"nothing in common": {
+			target: []testChunk{a, b},
+			seeds:  [][]testChunk{{c, d}},
+			store:  []testChunk{a, b},
 		},
 	}
-
 	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			// Build the destination file so we can chunk it
-			tmp := t.TempDir()
-			dst := filepath.Join(tmp, "dst")
-			dstBytes := join(test.target...)
-			require.NoError(t, os.WriteFile(dst, dstBytes, 0644))
+		idx, expected := chunkIndex(test.target...), chunkContent(test.target...)
 
-			// Record the checksum of the target file, used to compare to the output later
-			dstSum := md5.Sum(dstBytes)
+		// The existing files don't have any of the chunks
+		for existing, content := range map[string][]byte{
+			"new file":     nil,
+			"empty file":   {},
+			"smaller file": bytes.Repeat([]byte{0xff}, len(expected)/2),
+			"larger file":  bytes.Repeat([]byte{0xff}, len(expected)*2),
+		} {
+			t.Run(name+"/"+existing, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(dir, "target")
+				if content != nil {
+					require.NoError(t, os.WriteFile(target, content, 0644))
+				}
+				var seeds []Seed
+				for i, seed := range test.seeds {
+					seeds = append(seeds, newChunkSeed(t, target, filepath.Join(dir, fmt.Sprintf("seed%d", i)), seed...))
+				}
 
-			// Chunk the file to get an index
-			dstIndex, _, err := IndexFromFile(
-				context.Background(),
-				dst,
-				10,
-				chunkers.DefaultChunkingSettings(),
-				NewProgressBar(""),
-			)
-			require.NoError(t, err)
-
-			// Chop up the input file into the store
-			err = ChopFile(context.Background(), dst, dstIndex.Chunks, s, 10, NewProgressBar(""))
-			require.NoError(t, err)
-
-			// Build the seed files and indexes then populate the array of seeds
-			var seeds []Seed
-			for i, f := range test.seeds {
-				seedFile := filepath.Join(tmp, fmt.Sprintf("seed%d", i))
-				require.NoError(t, os.WriteFile(seedFile, join(f...), 0644))
-				seedIndex, _, err := IndexFromFile(
-					context.Background(),
-					seedFile,
-					10,
-					chunkers.DefaultChunkingSettings(),
-					NewProgressBar(""),
-				)
+				stats, err := AssembleFile(context.Background(), target, idx, chunkStore(test.store...), seeds, testAssembleOptions)
 				require.NoError(t, err)
-				seed, err := NewFileSeed(dst, seedFile, seedIndex, IndexRegenerationSettings{})
-				require.NoError(t, err)
-				seeds = append(seeds, seed)
-			}
+				assert.Equal(t, uint64(len(test.store)), stats.ChunksFromStore, "ChunksFromStore")
+				// Null chunks are in place already where the file is extended
+				assert.Equal(t, uint64(len(test.target)-len(test.store)), stats.ChunksFromSeeds+stats.ChunksInPlace, "ChunksFromSeeds")
 
-			_, err = AssembleFile(context.Background(), dst, dstIndex, s, seeds,
-				AssembleOptions{10, InvalidSeedActionBailOut},
-			)
-			require.NoError(t, err)
-			b, err := os.ReadFile(dst)
-			require.NoError(t, err)
-			outSum := md5.Sum(b)
-			assert.Equal(t, dstSum, outSum, "checksum of extracted file doesn't match expected")
-		})
+				got, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(expected, got), "unexpected content")
+			})
+		}
 	}
-
 }
 
-// TestSelfSeedInPlace is the same as TestSelfSeed but the target file is
-// pre-populated with the correct content before extraction. Every chunk must
-// be kept in-place and the self-seed must not cause any re-writes.
-func TestSelfSeedInPlace(t *testing.T) {
-	// Setup a temporary store
-	store := t.TempDir()
-
-	s, err := NewLocalStore(store, StoreOptions{})
+// newChunkSeed writes the chunks to a file and returns a seed of it. The file
+// looks like it was last written to some time ago, otherwise the output would
+// be verified after the assembly.
+func newChunkSeed(t *testing.T, target, file string, chunks ...testChunk) *FileSeed {
+	t.Helper()
+	writeOldFile(t, file, chunkContent(chunks...))
+	seed, err := NewFileSeed(target, file, chunkIndex(chunks...), IndexRegenerationSettings{})
 	require.NoError(t, err)
+	return seed
+}
 
-	// Build a number of fake chunks that can then be used in the test in any order
-	type rawChunk struct {
-		id   ChunkID
-		data []byte
-	}
-	size := 1024
-	numChunks := 10
-	chunks := make([]rawChunk, numChunks)
+// TestAssembleSeedsRandomized extracts random targets with random file seeds,
+// with and without cloning, into new files as well as over existing ones. The
+// store doesn't have any chunk that can be found in a seed.
+func TestAssembleSeedsRandomized(t *testing.T) {
+	run := func(t *testing.T, clone bool) {
+		rng := mrand.New(mrand.NewPCG(1, 2))
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
 
-	for i := range numChunks {
-		b := make([]byte, size)
-		rand.Read(b)
-		chunk := NewChunk(b)
-		require.NoError(t, s.StoreChunk(chunk))
-		chunks[i] = rawChunk{chunk.ID(), b}
-	}
+		// Chunks start in the middle of a block as well as at the start of
+		// one, and are large enough to have whole blocks to clone
+		require.NoError(t, os.WriteFile(target, nil, 0644))
+		half := int(blocksizeOfFile(target)) / 2
+		sizes := make([]int, 8)
+		for i := range sizes {
+			sizes[i] = half * (rng.IntN(6) + 1)
+		}
+		pool := append(randomChunks(sizes...), filledChunk(6*half, 0))
+		randomLayout := func() []int {
+			layout := make([]int, rng.IntN(8)+1)
+			for i := range layout {
+				layout[i] = rng.IntN(len(pool))
+			}
+			return layout
+		}
 
-	// The target is pre-written with the correct content,
-	// so every chunk should be detected as in-place.
-	tests := map[string]struct {
-		index []int
-	}{
-		"single chunk": {
-			index: []int{0},
-		},
-		"repeating single chunk": {
-			index: []int{0, 0, 0, 0, 0},
-		},
-		"repeating chunk sequence": {
-			index: []int{0, 1, 2, 0, 1, 2, 2},
-		},
-		"repeating chunk sequence mid file": {
-			index: []int{1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
-		},
-		"repeating chunk sequence reversed": {
-			index: []int{0, 1, 2, 2, 1, 0},
-		},
-		"non-repeating chunks": {
-			index: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
-		},
-	}
-
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			// Build an index from the target chunks
-			var idx Index
-			var b []byte
-			for i, p := range test.index {
-				chunk := IndexChunk{
-					ID:    chunks[p].id,
-					Start: uint64(i * size),
-					Size:  uint64(size),
-				}
-				b = append(b, chunks[p].data...)
-				idx.Chunks = append(idx.Chunks, chunk)
+		var cloned uint64
+		for range 100 {
+			var existing []int
+			require.NoError(t, os.RemoveAll(target))
+			if rng.IntN(2) == 0 {
+				existing = randomLayout()
+				require.NoError(t, os.WriteFile(target, chunkContent(pickChunks(pool, existing...)...), 0644))
 			}
 
-			// Calculate the expected checksum
-			sum := md5.Sum(b)
-
-			// Build a temp target file pre-populated with the correct content
-			dst := filepath.Join(t.TempDir(), "dst")
-			require.NoError(t, os.WriteFile(dst, b, 0644))
-
-			// Extract the file
-			stats, err := AssembleFile(context.Background(), dst, idx, s, nil,
-				AssembleOptions{1, InvalidSeedActionBailOut},
+			// The null chunk isn't needed in the store either
+			store := chunkStore(pool[:len(pool)-1]...)
+			var (
+				seeds       []Seed
+				seedLayouts [][]int
 			)
-			require.NoError(t, err)
+			for i := range rng.IntN(3) {
+				layout := randomLayout()
+				chunks := pickChunks(pool, layout...)
+				seed := newChunkSeed(t, target, filepath.Join(dir, fmt.Sprintf("seed%d", i)), chunks...)
+				seed.canReflink = clone
+				seeds = append(seeds, seed)
+				seedLayouts = append(seedLayouts, layout)
+				for _, c := range chunks {
+					delete(store.Chunks, c.id)
+				}
+			}
 
-			// Compare the checksums to that of the input data
-			b, err = os.ReadFile(dst)
+			layout := randomLayout()
+			chunks := pickChunks(pool, layout...)
+			idx := chunkIndex(chunks...)
+			idx.Index.ChunkSizeMax = uint64(6 * half)
+			stats, err := AssembleFile(context.Background(), target, idx, store, seeds, testAssembleOptions)
+			require.NoError(t, err, "target %v over %v with seeds %v", layout, existing, seedLayouts)
+			got, err := os.ReadFile(target)
 			require.NoError(t, err)
-			outSum := md5.Sum(b)
-			assert.Equal(t, sum, outSum, "checksum of extracted file doesn't match expected")
-
-			// All chunks must be in-place. The plan generator creates skip
-			// placements before matching the self-seed, so repeated chunks
-			// are not re-written from the self-seed.
-			assert.Equal(t, uint64(len(test.index)), stats.ChunksInPlace, "expected all chunks in-place")
-		})
+			require.True(t, bytes.Equal(chunkContent(chunks...), got), "target %v over %v with seeds %v", layout, existing, seedLayouts)
+			cloned += stats.BytesCloned
+		}
+		if clone {
+			require.NotZero(t, cloned, "nothing was cloned")
+		}
 	}
 
+	t.Run("copy", func(t *testing.T) { run(t, false) })
+	t.Run("clone", func(t *testing.T) {
+		stubCloneRange(t, copyAsClone)
+		run(t, true)
+	})
+}
+
+// A chunk that's repeated in the target is only read from the store once.
+// Extracting over the result finds all chunks in place.
+func TestAssembleSelfSeed(t *testing.T) {
+	chunks := randomChunks(1024, 768, 512, 896)
+	for name, layout := range map[string][]int{
+		"single chunk":                     {0},
+		"non-repeating":                    {0, 1, 2, 3},
+		"repeating chunk":                  {0, 0, 0, 0, 0},
+		"repeating sequence":               {0, 1, 2, 0, 1, 2, 2},
+		"repeating sequence mid file":      {1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
+		"repeating chunks in other orders": {0, 1, 2, 2, 1, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "target")
+			layoutChunks := pickChunks(chunks, layout...)
+			idx, expected := chunkIndex(layoutChunks...), chunkContent(layoutChunks...)
+			unique := len(slices.Compact(slices.Sorted(slices.Values(layout))))
+
+			stats, err := AssembleFile(context.Background(), target, idx, chunkStore(chunks...), nil, testAssembleOptions)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(unique), stats.ChunksFromStore, "ChunksFromStore")
+			assert.Equal(t, uint64(len(layout)-unique), stats.ChunksFromSeeds, "ChunksFromSeeds")
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+
+			stats, err = AssembleFile(context.Background(), target, idx, chunkStore(), nil, testAssembleOptions)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(len(layout)), stats.ChunksInPlace, "ChunksInPlace")
+			got, err = os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		})
+	}
+}
+
+// Null chunks don't have to be written to a blank file, which keeps it sparse.
+// There is no need to look for them in it either.
+func TestAssembleNullChunksSkipBlank(t *testing.T) {
+	null := filledChunk(1024, 0)
+	for name, test := range map[string]struct {
+		existing []byte
+		written  uint64
+	}{
+		"new file":      {existing: nil, written: 0},
+		"empty file":    {existing: []byte{}, written: 0},
+		"existing file": {existing: bytes.Repeat([]byte{1}, 3*1024), written: 3 * 1024},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "target")
+			if test.existing != nil {
+				require.NoError(t, os.WriteFile(target, test.existing, 0644))
+			}
+			stats, err := AssembleFile(context.Background(), target, chunkIndex(null, null, null), chunkStore(), nil, testAssembleOptions)
+			require.NoError(t, err)
+			require.Equal(t, test.written, stats.BytesCopied+stats.BytesCloned)
+			require.Equal(t, uint64(3), stats.ChunksFromSeeds, "a blank file isn't read to find chunks in place")
+
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, make([]byte, 3*1024), got)
+		})
+	}
+}
+
+// If a chunk can't be read from the store, the assembly fails with the error
+// of the store, regardless of what other chunks are being worked on.
+func TestAssembleStoreError(t *testing.T) {
+	storeErr := errors.New("store failure")
+	chunks := randomChunks(slices.Repeat([]int{64}, 20)...)
+
+	// The failing chunk is used twice, with one being copied from the other
+	failing := chunks[10]
+	layout := append(slices.Clone(chunks), failing)
+	good := chunkStore(chunks...)
+	store := &TestStore{
+		GetChunkFunc: func(id ChunkID) (*Chunk, error) {
+			if id == failing.id {
+				return nil, storeErr
+			}
+			return good.GetChunk(id)
+		},
+	}
+
+	for _, n := range []int{1, 4, 100} {
+		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
+			const size = 10000
+			target := filepath.Join(t.TempDir(), "target")
+			require.NoError(t, os.WriteFile(target, bytes.Repeat([]byte{0xff}, size), 0644))
+
+			_, err := AssembleFile(context.Background(), target, chunkIndex(layout...), store, nil,
+				AssembleOptions{N: n, InvalidSeedAction: InvalidSeedActionBailOut})
+			require.ErrorIs(t, err, storeErr)
+
+			// The data past the end may be needed when trying again
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, int64(size), info.Size(), "file size")
+		})
+	}
+}
+
+// What happens if a seed can't be used depends on the options. A seed that can
+// is used either way.
+func TestAssembleInvalidSeed(t *testing.T) {
+	chunks := randomChunks(1024, 768, 512)
+	a, b, c := chunks[0], chunks[1], chunks[2]
+
+	// The target has two of the chunks, in the wrong order. The third one is
+	// in a seed that's made unusable.
+	assemble := func(t *testing.T, action InvalidSeedAction, breakSeed func(name string) error) (Seed, *ExtractStats, error) {
+		t.Helper()
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		inPlace := newChunkSeed(t, target, target, a, b)
+		file := filepath.Join(dir, "seed")
+		writeOldFile(t, file, c.data)
+		idx := chunkIndex(c)
+		idx.Index.ChunkSizeMin = chunkers.DefaultChunkSizeMin
+		idx.Index.ChunkSizeAvg = chunkers.DefaultChunkSizeAvg
+		idx.Index.ChunkSizeMax = chunkers.DefaultChunkSizeMax
+		seed, err := NewFileSeed(target, file, idx, IndexRegenerationSettings{})
+		require.NoError(t, err)
+		require.NoError(t, breakSeed(file))
+
+		stats, err := AssembleFile(context.Background(), target, chunkIndex(b, a, c), chunkStore(c),
+			[]Seed{inPlace, seed}, AssembleOptions{N: 4, InvalidSeedAction: action})
+		if err == nil {
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, chunkContent(b, a, c), got)
+		}
+		return seed, stats, err
+	}
+	fromStore := func(t *testing.T, stats *ExtractStats) {
+		t.Helper()
+		assert.Equal(t, uint64(2), stats.ChunksInPlace, "ChunksInPlace")
+		assert.Equal(t, uint64(1), stats.ChunksFromStore, "ChunksFromStore")
+	}
+
+	for name, breakSeed := range map[string]func(name string) error{
+		"different data": func(name string) error { return os.WriteFile(name, make([]byte, len(c.data)), 0644) },
+		"too short":      func(name string) error { return os.Truncate(name, int64(len(c.data)-1)) },
+		"missing":        os.Remove,
+	} {
+		t.Run(name+"/bail out", func(t *testing.T) {
+			seed, _, err := assemble(t, InvalidSeedActionBailOut, breakSeed)
+			var invalid SeedInvalid
+			require.ErrorAs(t, err, &invalid)
+			require.Equal(t, []Seed{seed}, invalid.Seeds)
+		})
+		t.Run(name+"/skip", func(t *testing.T) {
+			_, stats, err := assemble(t, InvalidSeedActionSkip, breakSeed)
+			require.NoError(t, err)
+			fromStore(t, stats)
+		})
+		t.Run(name+"/regenerate", func(t *testing.T) {
+			_, stats, err := assemble(t, InvalidSeedActionRegenerate, breakSeed)
+			if name == "missing" { // there is nothing to make an index of
+				require.ErrorIs(t, err, fs.ErrNotExist)
+				return
+			}
+			require.NoError(t, err)
+			fromStore(t, stats)
+		})
+	}
 }
 
 // Null segments skip the destination read-back after writing since they have

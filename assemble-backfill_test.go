@@ -2,10 +2,10 @@ package desync
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,24 +136,53 @@ func TestAssembleSeedChangedDuringAssembly(t *testing.T) {
 
 // Without a change, the output isn't checked again.
 func TestAssembleSeedUnchanged(t *testing.T) {
+	chunks := randomChunks(1024, 768, 512)
+	first, fromSeed, last := chunks[0], chunks[1], chunks[2]
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	seed := newChunkSeed(t, target, filepath.Join(dir, "seed"), fromSeed)
+
+	// Damage the first chunk of the target once it's written. With one worker
+	// that's the case when the last one is read from the store. It would be
+	// repaired if the output was checked.
+	store := &TestStore{GetChunkFunc: func(id ChunkID) (*Chunk, error) {
+		if id == last.id {
+			f, err := os.OpenFile(target, os.O_WRONLY, 0)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			if _, err := f.WriteAt(make([]byte, len(first.data)), 0); err != nil {
+				return nil, err
+			}
+		}
+		return chunkStore(first, last).GetChunk(id)
+	}}
+	stats, err := AssembleFile(context.Background(), target, chunkIndex(first, fromSeed, last), store,
+		[]Seed{seed}, AssembleOptions{N: 1, InvalidSeedAction: InvalidSeedActionBailOut})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), stats.ChunksFromSeeds)
+	assert.Equal(t, uint64(0), stats.ChunksBackfilled)
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, join(make([]byte, len(first.data)), fromSeed.data, last.data), got)
+}
+
+// A seed that's gone by the time it's needed fails the assembly.
+func TestAssembleSeedRemovedDuringAssembly(t *testing.T) {
 	chunks := randomChunks(1024, 768)
 	fromStore, fromSeed := chunks[0], chunks[1]
 	dir := t.TempDir()
-	seedFile := filepath.Join(dir, "seed")
-	writeOldFile(t, seedFile, fromSeed.data)
 	target := filepath.Join(dir, "target")
-	seed, err := NewFileSeed(target, seedFile, chunkIndex(fromSeed), IndexRegenerationSettings{})
-	require.NoError(t, err)
+	seedFile := filepath.Join(dir, "seed")
+	seed := newChunkSeed(t, target, seedFile, fromSeed)
 
-	// Checking the output would fetch nothing, so count the chunks the
-	// store hands out instead: only the one assembly needs.
-	var fetched atomic.Int32
-	store := hookStore{Store: chunkStore(fromStore, fromSeed), hook: func() { fetched.Add(1) }}
-	stats, err := AssembleFile(context.Background(), target, chunkIndex(fromStore, fromSeed), store,
-		[]Seed{seed}, testAssembleOptions)
-	require.NoError(t, err)
-	assert.Equal(t, uint64(0), stats.ChunksBackfilled)
-	assert.Equal(t, int32(1), fetched.Load())
+	// With one worker, the chunk from the store is written first
+	store := hookStore{Store: chunkStore(fromStore), hook: func() { assert.NoError(t, os.Remove(seedFile)) }}
+	_, err := AssembleFile(context.Background(), target, chunkIndex(fromStore, fromSeed), store,
+		[]Seed{seed}, AssembleOptions{N: 1, InvalidSeedAction: InvalidSeedActionBailOut})
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 func TestChunksInTargetNullChunks(t *testing.T) {
