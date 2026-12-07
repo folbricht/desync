@@ -185,3 +185,100 @@ func TestSparseFileRetryAfterFailedLoad(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expected, buf)
 }
+
+// A file that exists already, but without a state to say what's in it, has to
+// be reset. Null chunks are never written to the sparse file, so anything left
+// in their place would be returned as data.
+func TestSparseFileResetsExistingFile(t *testing.T) {
+	index, s, expected := sparseFileWithNullChunk(t)
+
+	tests := map[string]struct {
+		size  int    // size of the existing file
+		state []byte // content of the state file, nil for none
+	}{
+		"same size":                {size: len(expected)},
+		"smaller":                  {size: len(expected) - 10},
+		"larger":                   {size: len(expected) + 10},
+		"state of different index": {size: len(expected), state: []byte{0xff, 0xff}},
+		"state but different size": {size: len(expected) - 10, state: []byte{0x07}},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			sparseFile := filepath.Join(dir, "sparse")
+			require.NoError(t, os.WriteFile(sparseFile, bytes.Repeat([]byte{0xff}, test.size), 0644))
+
+			var opt SparseFileOptions
+			if test.state != nil {
+				opt.StateSaveFile = filepath.Join(dir, "state")
+				require.NoError(t, os.WriteFile(opt.StateSaveFile, test.state, 0644))
+			}
+
+			sparse, err := NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(expected, readSparseFile(t, sparse)), "unexpected content")
+		})
+	}
+}
+
+// With a state that matches, the content of an existing file is used, and only
+// what's missing from it is loaded from the store.
+func TestSparseFileReusesStateAndFile(t *testing.T) {
+	index, s, expected := sparseFileWithNullChunk(t)
+	dir := t.TempDir()
+	sparseFile := filepath.Join(dir, "sparse")
+	opt := SparseFileOptions{StateSaveFile: filepath.Join(dir, "state")}
+
+	// Read the first chunk and save the state
+	sparse, err := NewSparseFile(sparseFile, index, s, opt)
+	require.NoError(t, err)
+	h, err := sparse.Open()
+	require.NoError(t, err)
+	first := make([]byte, index.Chunks[0].Size)
+	_, err = h.ReadAt(first, 0)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	require.NoError(t, sparse.WriteState())
+
+	// Record what is loaded when using the same file again
+	var loaded []ChunkID
+	recorder := &TestStore{
+		GetChunkFunc: func(id ChunkID) (*Chunk, error) {
+			loaded = append(loaded, id)
+			return s.GetChunk(id)
+		},
+	}
+	sparse, err = NewSparseFile(sparseFile, index, recorder, opt)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(expected, readSparseFile(t, sparse)), "unexpected content")
+	require.Equal(t, []ChunkID{index.Chunks[2].ID}, loaded)
+}
+
+// sparseFileWithNullChunk returns an index of a null chunk between two others,
+// a store with the chunks and the content they make up.
+func sparseFileWithNullChunk(t *testing.T) (Index, Store, []byte) {
+	t.Helper()
+	const size = 64
+	s := &TestStore{Chunks: make(map[ChunkID][]byte)}
+	index := Index{Index: FormatIndex{ChunkSizeMax: size}}
+	var content []byte
+	for _, b := range []byte{1, 0, 2} {
+		chunk := NewChunk(bytes.Repeat([]byte{b}, size))
+		require.NoError(t, s.StoreChunk(chunk))
+		index.Chunks = append(index.Chunks, IndexChunk{ID: chunk.ID(), Start: uint64(len(content)), Size: size})
+		content = append(content, bytes.Repeat([]byte{b}, size)...)
+	}
+	require.Equal(t, NewNullChunk(size).ID, index.Chunks[1].ID)
+	return index, s, content
+}
+
+func readSparseFile(t *testing.T, sparse *SparseFile) []byte {
+	t.Helper()
+	h, err := sparse.Open()
+	require.NoError(t, err)
+	defer h.Close()
+	b := make([]byte, sparse.Length())
+	_, err = h.ReadAt(b, 0)
+	require.NoError(t, err)
+	return b
+}
