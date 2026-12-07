@@ -1,8 +1,10 @@
 package desync
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"sort"
 	"sync"
@@ -24,12 +26,14 @@ type SparseFileOptions struct {
 	// Optional, save the state of the sparse file on exit or SIGHUP. The state file
 	// contains information which chunks from the index have been read and are
 	// populated in the sparse file. If the state and sparse file exist and match,
-	// the sparse file is used as is (not re-populated).
+	// the sparse file is used as is (not re-populated). If they don't match, the state
+	// is replaced with one that has no chunks.
 	StateSaveFile string
 
 	// Optional, load all chunks that are marked as read in this state file. It is used
 	// to pre-populate a new sparse file if the sparse file or the save state file aren't
 	// present or don't match the index. SaveStateFile and StateInitFile can be the same.
+	// In that case, the chunks to load are only kept if the state is saved at the end.
 	StateInitFile string
 
 	// Optional, number of goroutines to preload chunks from StateInitFile.
@@ -59,8 +63,8 @@ func NewSparseFile(name string, idx Index, s Store, opt SparseFileOptions) (*Spa
 	}
 
 	// Simple check to see if the file is correct for the given index by
-	// just comparing the size. If it's not, then just reset the file and
-	// don't load a state.
+	// just comparing the size. If it's not, then resize the file and don't
+	// load a state.
 	stat, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -83,28 +87,43 @@ func NewSparseFile(name string, idx Index, s Store, opt SparseFileOptions) (*Spa
 		}
 	}
 
-	// Start with a blank file at full size, that way we can skip loading
-	// null-chunks. Without a state it's not known what an existing file
-	// contains, so anything in it is dropped first.
-	if err = f.Truncate(0); err != nil {
-		return nil, err
-	}
-	if err = f.Truncate(idx.Length()); err != nil {
-		return nil, err
-	}
-
-	// Try to initialize the sparse file from a prior state file if one is provided.
-	// This will concurrently load all chunks marked "done" in the state file and
-	// write them to the sparse file.
+	// Read the state used to initialize the file, if one is provided. It can be
+	// the same file as the one the state is saved to.
+	var initState bitmap.Bitmap
 	if opt.StateInitFile != "" {
 		initFile, err := os.Open(opt.StateInitFile)
 		if err != nil {
 			return nil, err
 		}
 		defer initFile.Close()
-		if err := loader.preloadChunksFromState(initFile, opt.StateInitConcurrency); err != nil {
+		initState, err = loader.stateFromReader(initFile)
+		if err != nil {
 			return nil, err
 		}
+	}
+
+	// A saved state that wasn't used doesn't match what's in the file. Replace it
+	// now as it could be taken for a match later, once the file has the right
+	// size, if this process doesn't get to save its own.
+	if opt.StateSaveFile != "" {
+		if _, err := os.Stat(opt.StateSaveFile); !errors.Is(err, fs.ErrNotExist) {
+			if err := sf.WriteState(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Set the size of the file. Any data in it is kept, it can be in use by
+	// another process or be needed for a state that was saved before. It's
+	// overwritten as chunks are loaded.
+	if err = f.Truncate(idx.Length()); err != nil {
+		return nil, err
+	}
+
+	// Concurrently load all chunks marked "done" in the initial state and write
+	// them to the sparse file.
+	if initState != nil {
+		loader.preloadChunks(initState, opt.StateInitConcurrency)
 	}
 
 	return sf, nil
@@ -130,12 +149,25 @@ func (sf *SparseFile) WriteState() error {
 	if sf.opt.StateSaveFile == "" {
 		return nil
 	}
-	f, err := os.Create(sf.opt.StateSaveFile)
+
+	// Write over an existing state rather than truncating it first. It's not
+	// possible to start from an empty one, if this were to fail.
+	f, err := os.OpenFile(sf.opt.StateSaveFile, os.O_WRONLY|os.O_CREATE, 0666)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return sf.loader.writeState(f)
+	if err := sf.loader.writeState(f); err != nil {
+		return err
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	size, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	return f.Truncate(size)
 }
 
 // ReadAt reads from the sparse file. All accessed ranges are first written
@@ -218,10 +250,6 @@ func (l *sparseFileLoader) loadRange(start, length int64) error {
 		if b {
 			continue
 		}
-		// The file is truncated and blank, so no need to load null chunks
-		if l.chunks[i].ID == l.nullChunk.ID {
-			continue
-		}
 		chunksNeeded = append(chunksNeeded, i)
 	}
 	l.mu.RUnlock()
@@ -255,11 +283,7 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 		return nil
 	}
 
-	chunk, err := l.s.GetChunk(c.ID)
-	if err != nil {
-		return err
-	}
-	b, err := chunk.Data()
+	b, err := l.chunkData(c.ID)
 	if err != nil {
 		return err
 	}
@@ -270,14 +294,37 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 	}
 	defer f.Close()
 
-	if _, err := f.WriteAt(b, int64(c.Start)); err != nil {
-		return err
+	// Null chunks are only written if there's something else in their place, so
+	// that a new file remains sparse.
+	if c.ID != l.nullChunk.ID || !hasDataAt(f, b, int64(c.Start)) {
+		if _, err := f.WriteAt(b, int64(c.Start)); err != nil {
+			return err
+		}
 	}
 
 	l.mu.Lock()
 	l.done.Set(i, true)
 	l.mu.Unlock()
 	return nil
+}
+
+// chunkData returns the data of a chunk, from the store unless it's a null chunk.
+func (l *sparseFileLoader) chunkData(id ChunkID) ([]byte, error) {
+	if id == l.nullChunk.ID {
+		return l.nullChunk.Data, nil
+	}
+	chunk, err := l.s.GetChunk(id)
+	if err != nil {
+		return nil, err
+	}
+	return chunk.Data()
+}
+
+// hasDataAt returns true if the file contains the data at the offset.
+func hasDataAt(f *os.File, data []byte, offset int64) bool {
+	b := make([]byte, len(data))
+	_, err := f.ReadAt(b, offset)
+	return err == nil && bytes.Equal(b, data)
 }
 
 // writeState saves the current internal state about which chunks have
@@ -307,14 +354,8 @@ func (l *sparseFileLoader) loadState(r io.Reader) error {
 	return nil
 }
 
-// Starts n goroutines to pre-load chunks that were marked as "done" in a state
-// file.
-func (l *sparseFileLoader) preloadChunksFromState(r io.Reader, n int) error {
-	state, err := l.stateFromReader(r)
-	if err != nil {
-		return err
-	}
-
+// Starts n goroutines to pre-load chunks that are marked as "done" in a state.
+func (l *sparseFileLoader) preloadChunks(state bitmap.Bitmap, n int) {
 	// Start the workers for parallel pre-loading
 	ch := make(chan int)
 	for range n {
@@ -335,7 +376,6 @@ func (l *sparseFileLoader) preloadChunksFromState(r io.Reader, n int) error {
 		}
 		close(ch)
 	}()
-	return nil
 }
 
 func (l *sparseFileLoader) stateFromReader(r io.Reader) (bitmap.Bitmap, error) {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -187,10 +188,9 @@ func TestSparseFileRetryAfterFailedLoad(t *testing.T) {
 	require.Equal(t, expected, buf)
 }
 
-// A file that exists already, but without a state to say what's in it, has to
-// be reset. Null chunks are never written to the sparse file, so anything left
-// in their place would be returned as data.
-func TestSparseFileResetsExistingFile(t *testing.T) {
+// Data in a file that exists already, but without a state to say what it is, isn't
+// used. That includes data in place of null chunks, which aren't in a new file.
+func TestSparseFileIgnoresUnknownData(t *testing.T) {
 	index, s, expected := sparseFileWithNullChunk(t)
 
 	tests := map[string]struct {
@@ -200,7 +200,7 @@ func TestSparseFileResetsExistingFile(t *testing.T) {
 		"same size":                {size: len(expected)},
 		"smaller":                  {size: len(expected) - 10},
 		"larger":                   {size: len(expected) + 10},
-		"state of different index": {size: len(expected), state: []byte{0xff, 0xff}},
+		"state of wrong length":    {size: len(expected), state: []byte{0xff, 0xff}},
 		"state but different size": {size: len(expected) - 10, state: []byte{0x07}},
 	}
 	for name, test := range tests {
@@ -217,6 +217,11 @@ func TestSparseFileResetsExistingFile(t *testing.T) {
 
 			sparse, err := NewSparseFile(sparseFile, index, s, opt)
 			require.NoError(t, err)
+			if test.state != nil {
+				state, err := os.ReadFile(opt.StateSaveFile)
+				require.NoError(t, err)
+				require.Equal(t, []byte{0}, state, "state")
+			}
 			require.True(t, bytes.Equal(expected, readSparseFile(t, sparse)), "unexpected content")
 		})
 	}
@@ -291,6 +296,139 @@ func TestSparseFileReadWithoutChunks(t *testing.T) {
 			n, err := h.ReadAt(make([]byte, test.length), test.offset)
 			require.Equal(t, test.err, err)
 			require.Zero(t, n)
+		})
+	}
+}
+
+// Data that was loaded isn't lost to anything that still relies on it.
+func TestSparseFileKeepsData(t *testing.T) {
+	index, s, expected := sparseFileWithNullChunk(t)
+
+	for name, test := range map[string]func(t *testing.T, sparseFile string, opt SparseFileOptions){
+		"used without state": func(t *testing.T, sparseFile string, opt SparseFileOptions) {
+			_, err := NewSparseFile(sparseFile, index, s, SparseFileOptions{})
+			require.NoError(t, err)
+		},
+		"file removed, state not saved": func(t *testing.T, sparseFile string, opt SparseFileOptions) {
+			require.NoError(t, os.Remove(sparseFile))
+			_, err := NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+		},
+		"file too large, state not saved": func(t *testing.T, sparseFile string, opt SparseFileOptions) {
+			require.NoError(t, os.Truncate(sparseFile, int64(len(expected)+1)))
+			_, err := NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+		},
+		"file replaced, state not saved": func(t *testing.T, sparseFile string, opt SparseFileOptions) {
+			require.NoError(t, os.WriteFile(sparseFile, []byte("something else"), 0644))
+			_, err := NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+		},
+		"failed to initialize": func(t *testing.T, sparseFile string, opt SparseFileOptions) {
+			opt.StateSaveFile, opt.StateInitFile = "", filepath.Join(t.TempDir(), "missing")
+			_, err := NewSparseFile(sparseFile, index, s, opt)
+			require.Error(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			sparseFile := filepath.Join(dir, "sparse")
+			opt := SparseFileOptions{StateSaveFile: filepath.Join(dir, "state")}
+
+			// Load all chunks, and save the state
+			sparse, err := NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+			require.Equal(t, expected, readSparseFile(t, sparse))
+			require.NoError(t, sparse.WriteState())
+
+			// Do something with the file, then use it with the state again
+			test(t, sparseFile, opt)
+			sparse, err = NewSparseFile(sparseFile, index, s, opt)
+			require.NoError(t, err)
+			require.Equal(t, expected, readSparseFile(t, sparse))
+		})
+	}
+
+	t.Run("used twice at the same time", func(t *testing.T) {
+		sparseFile := filepath.Join(t.TempDir(), "sparse")
+		first, err := NewSparseFile(sparseFile, index, s, SparseFileOptions{})
+		require.NoError(t, err)
+		require.Equal(t, expected, readSparseFile(t, first))
+
+		second, err := NewSparseFile(sparseFile, index, s, SparseFileOptions{})
+		require.NoError(t, err)
+		require.Equal(t, expected, readSparseFile(t, first))
+		require.Equal(t, expected, readSparseFile(t, second))
+	})
+}
+
+// Null chunks don't have to be written to a new file, which keeps it sparse.
+func TestSparseFileNullChunkNotWritten(t *testing.T) {
+	index, s, _ := sparseFileWithNullChunk(t)
+	sparseFile := filepath.Join(t.TempDir(), "sparse")
+	sparse, err := NewSparseFile(sparseFile, index, s, SparseFileOptions{})
+	require.NoError(t, err)
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(sparseFile, old, old))
+	before, err := os.Stat(sparseFile)
+	require.NoError(t, err)
+
+	h, err := sparse.Open()
+	require.NoError(t, err)
+	defer h.Close()
+	c := index.Chunks[1]
+	b := bytes.Repeat([]byte{0xff}, int(c.Size))
+	_, err = h.ReadAt(b, int64(c.Start))
+	require.NoError(t, err)
+	require.Equal(t, make([]byte, c.Size), b)
+
+	after, err := os.Stat(sparseFile)
+	require.NoError(t, err)
+	require.Equal(t, before.ModTime(), after.ModTime(), "written to")
+}
+
+// The state doesn't have to be saved to a regular file.
+func TestSparseFileStateNotRegularFile(t *testing.T) {
+	index, s, expected := sparseFileWithNullChunk(t)
+	sparse, err := NewSparseFile(filepath.Join(t.TempDir(), "sparse"), index, s, SparseFileOptions{StateSaveFile: os.DevNull})
+	require.NoError(t, err)
+	require.Equal(t, expected, readSparseFile(t, sparse))
+	require.NoError(t, sparse.WriteState())
+}
+
+// Chunks in the initial state are loaded into a new file without being read. The
+// state can be the one that's saved to as well.
+func TestSparseFileInitialState(t *testing.T) {
+	index, s, _ := sparseFileWithNullChunk(t)
+	for name, save := range map[string]bool{"init only": false, "init and save": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			opt := SparseFileOptions{StateInitFile: filepath.Join(dir, "state"), StateInitConcurrency: 2}
+			if save {
+				opt.StateSaveFile = opt.StateInitFile
+			}
+			// The null chunk and the one after it, but not the first
+			require.NoError(t, os.WriteFile(opt.StateInitFile, []byte{0b110}, 0644))
+
+			// The null chunk isn't requested from the store
+			loaded := make(chan ChunkID, len(index.Chunks))
+			recorder := &TestStore{
+				GetChunkFunc: func(id ChunkID) (*Chunk, error) {
+					loaded <- id
+					return s.GetChunk(id)
+				},
+			}
+			sparse, err := NewSparseFile(filepath.Join(dir, "sparse"), index, recorder, opt)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				sparse.loader.mu.RLock()
+				defer sparse.loader.mu.RUnlock()
+				return sparse.loader.done.Get(1) && sparse.loader.done.Get(2)
+			}, 10*time.Second, time.Millisecond)
+			require.False(t, sparse.loader.done.Get(0))
+			close(loaded)
+			require.Equal(t, index.Chunks[2].ID, <-loaded)
+			require.Empty(t, loaded)
 		})
 	}
 }

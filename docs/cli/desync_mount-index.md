@@ -15,7 +15,10 @@ the file as read operations are performed. Once all chunks have been accessed, t
 file is fully populated. If --cor-state-save is given, a state file is written on
 termination (and on SIGHUP) containing information about which chunks of the index have
 or have not been read. A state file is only valid for one cache file and one index.
-When re-using it with a different index, data corruption can occur.
+When re-using it with a different index, data corruption can occur. If it doesn't match
+the cache file, like when that is new, it's replaced with a blank state on start. When
+using the same file for --cor-state-init, the chunks in it are loaded first, but need to
+be loaded again as they are read if the command isn't able to save the state at the end.
 
 This command supports the --store-file option which can be used to define the stores
 and caches in a JSON file. The config can then be reloaded by sending a SIGHUP without
