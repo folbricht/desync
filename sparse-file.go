@@ -160,6 +160,9 @@ func (sf *SparseFile) WriteState() error {
 	if err := sf.loader.writeState(f); err != nil {
 		return err
 	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return err
+	}
 	size, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err

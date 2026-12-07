@@ -387,6 +387,15 @@ func TestSparseFileNullChunkNotWritten(t *testing.T) {
 	require.Equal(t, before.ModTime(), after.ModTime(), "written to")
 }
 
+// The state doesn't have to be saved to a regular file.
+func TestSparseFileStateNotRegularFile(t *testing.T) {
+	index, s, expected := sparseFileWithNullChunk(t)
+	sparse, err := NewSparseFile(filepath.Join(t.TempDir(), "sparse"), index, s, SparseFileOptions{StateSaveFile: os.DevNull})
+	require.NoError(t, err)
+	require.Equal(t, expected, readSparseFile(t, sparse))
+	require.NoError(t, sparse.WriteState())
+}
+
 // Chunks in the initial state are loaded into a new file without being read. The
 // state can be the one that's saved to as well.
 func TestSparseFileInitialState(t *testing.T) {

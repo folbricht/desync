@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,18 @@ func TestMountIndex(t *testing.T) {
 	requireSameData(t, expected, b)
 }
 
-// The state is saved regardless of what ends the mount.
+// closeCounter counts how often it's closed.
+type closeCounter struct {
+	*SparseMountFS
+	closed atomic.Int32
+}
+
+func (c *closeCounter) Close() error {
+	c.closed.Add(1)
+	return c.SparseMountFS.Close()
+}
+
+// The state is saved, once, regardless of what ends the mount.
 func TestMountIndexSavesState(t *testing.T) {
 	index, s, expected := mountTestIndex(t)
 
@@ -42,7 +54,8 @@ func TestMountIndexSavesState(t *testing.T) {
 			state := filepath.Join(dir, "state")
 			ifs, err := NewSparseMountFS(index, "blob1", s, filepath.Join(dir, "sparse"), SparseFileOptions{StateSaveFile: state})
 			require.NoError(t, err)
-			mnt, cancel, done := startMount(t, index, s, ifs)
+			counter := &closeCounter{SparseMountFS: ifs}
+			mnt, cancel, done := startMount(t, index, s, counter)
 
 			b, err := os.ReadFile(filepath.Join(mnt, "blob1"))
 			require.NoError(t, err)
@@ -55,6 +68,8 @@ func TestMountIndexSavesState(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				require.FailNow(t, "still mounted")
 			}
+
+			require.EqualValues(t, 1, counter.closed.Load(), "closed")
 
 			// All chunks were read
 			saved, err := os.ReadFile(state)
