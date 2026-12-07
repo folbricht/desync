@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -117,39 +118,59 @@ func TestTarXattrHelpers(t *testing.T) {
 func TestTarXattrsRoundTrip(t *testing.T) {
 	xattrs := Xattrs{"user.comment": "hello", "user.tag": "v1"}
 
-	// CreateDir/File/Symlink hardcode FormatGNU, which archive/tar rejects
-	// in combination with xattrs. CreateDevice leaves the format
-	// unspecified, so the writer negotiates PAX and the xattr path is
-	// actually exercised.
-	var buf bytes.Buffer
-	w := NewTarWriter(&buf)
-	require.NoError(t, w.CreateDevice(NodeDevice{
-		Name: "dev0", Mode: 0644, Major: 1, Minor: 3, Xattrs: xattrs,
-	}))
-	require.NoError(t, w.CreateDevice(NodeDevice{
-		Name: "dev1", Mode: 0644, Major: 1, Minor: 4,
-	}))
-	require.NoError(t, w.Close())
-
-	// On the wire the xattrs must be SCHILY.xattr.<name> PAX records,
-	// exactly as the deprecated Header.Xattrs field produced them.
-	sr := gnutar.NewReader(bytes.NewReader(buf.Bytes()))
-	h, err := sr.Next()
-	require.NoError(t, err)
-	for k, v := range xattrs {
-		require.Equal(t, v, h.PAXRecords["SCHILY.xattr."+k],
-			"PAX record SCHILY.xattr.%s", k)
+	// Write every type of entry, with and without xattrs
+	tests := map[string]struct {
+		mode  os.FileMode
+		write func(w TarWriter, name string, mode os.FileMode, x Xattrs) error
+	}{
+		"dir": {os.ModeDir | os.ModeSticky | 0755, func(w TarWriter, name string, mode os.FileMode, x Xattrs) error {
+			return w.CreateDir(NodeDirectory{Name: name, Mode: mode, Xattrs: x})
+		}},
+		"file": {os.ModeSetuid | os.ModeSetgid | 0755, func(w TarWriter, name string, mode os.FileMode, x Xattrs) error {
+			return w.CreateFile(NodeFile{Name: name, Mode: mode, Xattrs: x, Size: 4, Data: strings.NewReader("data")})
+		}},
+		"symlink": {os.ModeSymlink | 0777, func(w TarWriter, name string, mode os.FileMode, x Xattrs) error {
+			return w.CreateSymlink(NodeSymlink{Name: name, Mode: mode, Xattrs: x, Target: "target"})
+		}},
+		"device": {os.ModeDevice | 0644, func(w TarWriter, name string, mode os.FileMode, x Xattrs) error {
+			return w.CreateDevice(NodeDevice{Name: name, Mode: mode, Xattrs: x, Major: 8, Minor: 1})
+		}},
 	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewTarWriter(&buf)
+			require.NoError(t, test.write(w, "with", test.mode, xattrs))
+			require.NoError(t, test.write(w, "without", test.mode, nil))
+			require.NoError(t, w.Close())
 
-	// Reading back through TarReader must reconstruct the xattr map, and a
-	// node without xattrs must yield a nil map (unchanged behavior).
-	rd := NewTarReader(bytes.NewReader(buf.Bytes()), TarReaderOptions{})
-	f0, err := rd.Next()
-	require.NoError(t, err)
-	require.Equal(t, map[string]string(xattrs), f0.Xattrs)
-	f1, err := rd.Next()
-	require.NoError(t, err)
-	require.Nil(t, f1.Xattrs, "expected nil xattrs for node without any")
-	_, err = rd.Next()
-	require.ErrorIs(t, err, io.EOF)
+			// In the archive, the xattrs must be SCHILY.xattr.<name> PAX
+			// records. Entries that have none remain in GNU format.
+			r := gnutar.NewReader(bytes.NewReader(buf.Bytes()))
+			h, err := r.Next()
+			require.NoError(t, err)
+			for k, v := range xattrs {
+				require.Equal(t, v, h.PAXRecords["SCHILY.xattr."+k], "PAX record SCHILY.xattr.%s", k)
+			}
+			h, err = r.Next()
+			require.NoError(t, err)
+			require.Equal(t, gnutar.FormatGNU, h.Format)
+			require.Empty(t, h.PAXRecords)
+
+			// Reading it back must return the same mode and xattrs
+			rd := NewTarReader(&buf, TarReaderOptions{})
+			f, err := rd.Next()
+			require.NoError(t, err)
+			require.Equal(t, "with", f.Name)
+			require.Equal(t, test.mode, f.Mode)
+			require.Equal(t, map[string]string(xattrs), f.Xattrs)
+			f, err = rd.Next()
+			require.NoError(t, err)
+			require.Equal(t, "without", f.Name)
+			require.Equal(t, test.mode, f.Mode)
+			require.Nil(t, f.Xattrs)
+			_, err = rd.Next()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
 }
