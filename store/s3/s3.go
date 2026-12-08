@@ -4,13 +4,19 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/folbricht/desync"
+	"github.com/folbricht/desync/internal/idleguard"
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -72,6 +78,20 @@ func NewStoreBase(u *url.URL, s3Creds *credentials.Credentials, region string, o
 	}
 	transport.MaxIdleConnsPerHost = max(transport.MaxIdleConnsPerHost, opt.MaxConcurrency())
 	transport.MaxIdleConns = max(transport.MaxIdleConns, opt.MaxConcurrency())
+	if opt.IdleTimeout > 0 {
+		dial := transport.DialContext
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// Set at dial so the TLS handshake counts; GotConn moves it to each
+			// request that uses the connection.
+			c := &progressConn{Conn: conn}
+			c.guard.Store(guardFrom(ctx))
+			return c, nil
+		}
+	}
 
 	s.client, err = minio.New(u.Host, &minio.Options{
 		Creds:        s3Creds,
@@ -116,6 +136,7 @@ retry:
 	// first read. Each attempt gets its own, mirroring the per-request timeout
 	// the HTTP stores get from their client.
 	ctx, cancel := s.opt.ContextWithTimeout(context.Background())
+	ctx, cancel = withIdleTimeout(ctx, cancel, s.opt.IdleTimeout)
 	defer cancel()
 	obj, err := s.client.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
 	if err != nil {
@@ -129,6 +150,9 @@ retry:
 	defer obj.Close()
 
 	b, err := io.ReadAll(obj)
+	if cause := context.Cause(ctx); errors.Is(err, context.Canceled) && errors.Is(cause, errIdleTimeout) {
+		err = cause
+	}
 	if err != nil {
 		// Don't retry if the chunk or the bucket doesn't exist, those aren't
 		// transient errors. A missing chunk in particular is a normal
@@ -166,6 +190,64 @@ retry:
 		return nil, fmt.Errorf("%s: %w", s.String(), err)
 	}
 	return chunk, nil
+}
+
+// errIdleTimeout is the cause of a context cancelled by the idle timeout.
+var errIdleTimeout = errors.New("no data received")
+
+// idleGuardKey is the context key of the guard a request's connection
+// reports progress to.
+type idleGuardKey struct{}
+
+func guardFrom(ctx context.Context) *idleguard.Guard {
+	g, _ := ctx.Value(idleGuardKey{}).(*idleguard.Guard)
+	return g
+}
+
+// withIdleTimeout returns a context that is cancelled once requests made with
+// it receive no data for timeout. The returned function releases it and calls
+// cancel, and must always be called.
+func withIdleTimeout(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, cancel
+	}
+	ctx, cancelIdle := context.WithCancelCause(ctx)
+	g := idleguard.New(timeout, func() {
+		cancelIdle(fmt.Errorf("%w for %s", errIdleTimeout, timeout))
+	})
+	ctx = context.WithValue(ctx, idleGuardKey{}, g)
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			conn := info.Conn
+			if c, ok := conn.(*tls.Conn); ok {
+				conn = c.NetConn()
+			}
+			if c, ok := conn.(*progressConn); ok {
+				c.guard.Store(g)
+			}
+		},
+	})
+	return ctx, func() {
+		g.Stop()
+		cancelIdle(nil)
+		cancel()
+	}
+}
+
+// progressConn reports reads from the network to the guard of the request using
+// it, one at a time over HTTP/1.1. The response body would only show whole TLS
+// records, and minio's object reader returns only once its buffer is full.
+type progressConn struct {
+	net.Conn
+	guard atomic.Pointer[idleguard.Guard]
+}
+
+func (c *progressConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if g := c.guard.Load(); n > 0 && g != nil {
+		g.Progress()
+	}
+	return n, err
 }
 
 // StoreChunk adds a new chunk to the store

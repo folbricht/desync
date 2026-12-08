@@ -12,10 +12,10 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/folbricht/desync"
+	"github.com/folbricht/desync/internal/idleguard"
 	specs "github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
@@ -180,75 +180,23 @@ type idleTimeoutTransport struct {
 
 func (t *idleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(req.Context())
-	guard := newIdleGuard(t.timeout, cancel)
+	guard := idleguard.New(t.timeout, cancel)
 	// Clone carries GetBody over untouched, leaving the request rewindable for
 	// the retry and re-authentication layers above.
 	req = req.Clone(ctx)
 	if req.Body != nil {
-		req.Body = &idleGuardReader{ReadCloser: req.Body, guard: guard}
+		req.Body = &idleguard.Reader{ReadCloser: req.Body, Guard: guard}
 	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
-		guard.stop()
+		guard.Stop()
 		cancel()
 		return nil, err
 	}
 	// The body outlives this call, so closing it is what stops the guard and
 	// releases the context.
-	resp.Body = &idleGuardReader{ReadCloser: resp.Body, guard: guard, cancel: cancel}
+	resp.Body = &idleguard.Reader{ReadCloser: resp.Body, Guard: guard, Cancel: cancel}
 	return resp, nil
-}
-
-// idleGuard cancels a request once nothing has moved for the timeout. Progress
-// is an atomic store rather than a timer reset, keeping it cheap on the read
-// path; the timer re-arms itself for the remainder when it fires on a transfer
-// that did move.
-type idleGuard struct {
-	timeout time.Duration
-	cancel  context.CancelFunc
-	last    atomic.Int64
-	timer   *time.Timer
-}
-
-func newIdleGuard(timeout time.Duration, cancel context.CancelFunc) *idleGuard {
-	g := &idleGuard{timeout: timeout, cancel: cancel}
-	g.progress()
-	g.timer = time.AfterFunc(timeout, g.check)
-	return g
-}
-
-func (g *idleGuard) progress() { g.last.Store(time.Now().UnixNano()) }
-
-func (g *idleGuard) check() {
-	if idle := time.Since(time.Unix(0, g.last.Load())); idle < g.timeout {
-		g.timer.Reset(g.timeout - idle)
-		return
-	}
-	g.cancel()
-}
-
-func (g *idleGuard) stop() { g.timer.Stop() }
-
-type idleGuardReader struct {
-	io.ReadCloser
-	guard  *idleGuard
-	cancel context.CancelFunc
-}
-
-func (r *idleGuardReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if n > 0 {
-		r.guard.progress()
-	}
-	return n, err
-}
-
-func (r *idleGuardReader) Close() error {
-	if r.cancel != nil {
-		r.guard.stop()
-		defer r.cancel()
-	}
-	return r.ReadCloser.Close()
 }
 
 // NewStore initializes a store using an OCI registry as backend.
