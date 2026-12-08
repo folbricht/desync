@@ -2,11 +2,15 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/pem"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -190,4 +194,135 @@ func TestS3StoreTimeout(t *testing.T) {
 	defer cancel()
 	_, hasDeadline := ctx.Deadline()
 	require.False(t, hasDeadline, "a negative timeout means no deadline")
+}
+
+// The idle timeout fails a read that stops receiving data, but not one that is
+// merely slow. The gaps in the slow transfer are a tenth of the timeout, so a
+// loaded machine has plenty of slack before it cancels a transfer by mistake.
+func TestS3StoreIdleTimeout(t *testing.T) {
+	const timeout = time.Second
+	chunkId, err := desync.ChunkIDFromString("dda036db05bc2b99b6b9303d28496000c34b246457ae4bbf00fe625b5cabd7cd")
+	require.NoError(t, err)
+	b, err := os.ReadFile("../../cmd/desync/testdata/blob1.store/dda0/" + chunkId.String() + ".cacnk")
+	require.NoError(t, err)
+
+	complete := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
+	}
+	// Sends half the chunk, then nothing until the client gives up.
+	stalled := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b[:len(b)/2])
+		assert.NoError(t, http.NewResponseController(w).Flush())
+		<-r.Context().Done()
+	}
+
+	newStore := func(t *testing.T, endpoint url.URL, retry int) *Store {
+		endpoint.Path = "/doomsdaydevices/blob1.store/"
+		store, err := NewStore(&endpoint, credentials.New(&MockCredProvider{}), "vertucon-central",
+			desync.StoreOptions{IdleTimeout: timeout, Timeout: -1, ErrorRetry: retry}, minio.BucketLookupAuto)
+		require.NoError(t, err)
+		return &store
+	}
+	// newServer answers the first request with first and later ones in full.
+	newServer := func(t *testing.T, first http.HandlerFunc) (url.URL, *atomic.Int32) {
+		var requests atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				first(w, r)
+			} else {
+				complete(w, r)
+			}
+		}))
+		t.Cleanup(ts.Close)
+		u, err := url.Parse(ts.URL)
+		require.NoError(t, err)
+		return url.URL{Scheme: "s3+http", Host: u.Host}, &requests
+	}
+
+	t.Run("stalled", func(t *testing.T) {
+		u, requests := newServer(t, stalled)
+		began := time.Now()
+		_, err := newStore(t, u, 0).GetChunk(chunkId)
+		require.ErrorIs(t, err, errIdleTimeout)
+		require.Less(t, time.Since(began), 10*timeout)
+		require.EqualValues(t, 1, requests.Load(), "requests")
+	})
+
+	t.Run("stalled, with retry", func(t *testing.T) {
+		u, requests := newServer(t, stalled)
+		chunk, err := newStore(t, u, 1).GetChunk(chunkId)
+		require.NoError(t, err)
+		require.Equal(t, chunkId, chunk.ID())
+		require.EqualValues(t, 2, requests.Load(), "requests")
+	})
+
+	t.Run("stalled, with failover", func(t *testing.T) {
+		stalledURL, _ := newServer(t, stalled)
+		healthyURL, requests := newServer(t, complete)
+		chunk, err := desync.NewFailoverGroup(newStore(t, stalledURL, 0), newStore(t, healthyURL, 0)).GetChunk(chunkId)
+		require.NoError(t, err)
+		require.Equal(t, chunkId, chunk.ID())
+		require.EqualValues(t, 1, requests.Load(), "requests")
+	})
+
+	// The chunk fits in one TLS record that takes over twice the timeout to
+	// arrive, so only progress counted on the connection keeps the read going,
+	// also once the connection is reused.
+	t.Run("slow, over TLS", func(t *testing.T) {
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(complete))
+		ts.TLS = &tls.Config{DynamicRecordSizingDisabled: true}
+		ts.StartTLS()
+		t.Cleanup(ts.Close)
+		cert := filepath.Join(t.TempDir(), "cert.pem")
+		require.NoError(t, os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}), 0o600))
+		t.Setenv("SSL_CERT_FILE", cert)
+
+		proxy := trickleProxy(t, ts.Listener.Addr().String(), len(b)/25, timeout/10)
+		store := newStore(t, url.URL{Scheme: "s3+https", Host: proxy}, 0)
+		for range 2 {
+			began := time.Now()
+			chunk, err := store.GetChunk(chunkId)
+			require.NoError(t, err)
+			require.Equal(t, chunkId, chunk.ID())
+			require.Greater(t, time.Since(began), 2*timeout)
+		}
+	})
+}
+
+// trickleProxy forwards connections to addr. What the server sends is passed
+// on in pieces of at most n bytes, each after a pause of gap.
+func trickleProxy(t *testing.T, addr string, n int, gap time.Duration) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				server, err := net.Dial("tcp", addr)
+				if err != nil {
+					return
+				}
+				defer server.Close()
+				go func() { _, _ = io.Copy(server, client) }()
+				buf := make([]byte, n)
+				for {
+					m, err := server.Read(buf)
+					time.Sleep(gap)
+					if _, werr := client.Write(buf[:m]); werr != nil || err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
 }
