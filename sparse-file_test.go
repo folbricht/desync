@@ -423,9 +423,9 @@ func TestSparseFileInitialState(t *testing.T) {
 			require.Eventually(t, func() bool {
 				sparse.loader.mu.RLock()
 				defer sparse.loader.mu.RUnlock()
-				return sparse.loader.done.Get(1) && sparse.loader.done.Get(2)
+				return sparse.loader.done.get(1) && sparse.loader.done.get(2)
 			}, 10*time.Second, time.Millisecond)
-			require.False(t, sparse.loader.done.Get(0))
+			require.False(t, sparse.loader.done.get(0))
 			close(loaded)
 			require.Equal(t, index.Chunks[2].ID, <-loaded)
 			require.Empty(t, loaded)

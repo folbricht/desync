@@ -4,7 +4,6 @@ go 1.26.0
 
 require (
 	cloud.google.com/go/storage v1.71.1
-	github.com/boljen/go-bitmap v0.0.0-20151001105940-23cd2fb0ce7d
 	github.com/dchest/siphash v1.2.3
 	github.com/folbricht/tempfile v0.0.1
 	github.com/hanwen/go-fuse/v2 v2.11.0

@@ -74,9 +74,9 @@ func TestMountIndexSavesState(t *testing.T) {
 			// All chunks were read
 			saved, err := os.ReadFile(state)
 			require.NoError(t, err)
-			require.Equal(t, ifs.sf.loader.done.Data(false), saved)
+			require.Equal(t, ifs.sf.loader.done, bitmap(saved))
 			for i := range index.Chunks {
-				require.True(t, ifs.sf.loader.done.Get(i), "chunk %d", i)
+				require.True(t, ifs.sf.loader.done.get(i), "chunk %d", i)
 			}
 		})
 	}

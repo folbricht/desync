@@ -8,8 +8,6 @@ import (
 	"os"
 	"sort"
 	"sync"
-
-	"github.com/boljen/go-bitmap"
 )
 
 // SparseFile represents a file that is written as it is read (Copy-on-read). It is
@@ -89,7 +87,7 @@ func NewSparseFile(name string, idx Index, s Store, opt SparseFileOptions) (*Spa
 
 	// Read the state used to initialize the file, if one is provided. It can be
 	// the same file as the one the state is saved to.
-	var initState bitmap.Bitmap
+	var initState bitmap
 	if opt.StateInitFile != "" {
 		initFile, err := os.Open(opt.StateInitFile)
 		if err != nil {
@@ -191,7 +189,7 @@ type sparseIndexChunk struct {
 // Loader for sparse files
 type sparseFileLoader struct {
 	name string
-	done bitmap.Bitmap
+	done bitmap
 	mu   sync.RWMutex
 	s    Store
 
@@ -207,7 +205,7 @@ func newSparseFileLoader(name string, idx Index, s Store) *sparseFileLoader {
 
 	return &sparseFileLoader{
 		name:      name,
-		done:      bitmap.New(len(idx.Chunks)),
+		done:      newBitmap(len(idx.Chunks)),
 		chunks:    chunks,
 		s:         s,
 		nullChunk: NewNullChunk(idx.Index.ChunkSizeMax),
@@ -246,7 +244,7 @@ func (l *sparseFileLoader) loadRange(start, length int64) error {
 	var chunksNeeded []int
 	l.mu.RLock()
 	for i := first; i <= last; i++ {
-		b := l.done.Get(i)
+		b := l.done.get(i)
 		if b {
 			continue
 		}
@@ -277,7 +275,7 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 	// file. A failed load never sets it, so this stays false and the load
 	// is retried until it succeeds.
 	l.mu.RLock()
-	loaded := l.done.Get(i)
+	loaded := l.done.get(i)
 	l.mu.RUnlock()
 	if loaded {
 		return nil
@@ -303,7 +301,7 @@ func (l *sparseFileLoader) loadChunk(i int) error {
 	}
 
 	l.mu.Lock()
-	l.done.Set(i, true)
+	l.done.set(i)
 	l.mu.Unlock()
 	return nil
 }
@@ -335,7 +333,7 @@ func (l *sparseFileLoader) writeState(w io.Writer) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	_, err := w.Write(l.done.Data(false))
+	_, err := w.Write(l.done)
 	return err
 }
 
@@ -355,7 +353,7 @@ func (l *sparseFileLoader) loadState(r io.Reader) error {
 }
 
 // Starts n goroutines to pre-load chunks that are marked as "done" in a state.
-func (l *sparseFileLoader) preloadChunks(state bitmap.Bitmap, n int) {
+func (l *sparseFileLoader) preloadChunks(state bitmap, n int) {
 	// Start the workers for parallel pre-loading
 	ch := make(chan int)
 	for range n {
@@ -370,7 +368,7 @@ func (l *sparseFileLoader) preloadChunks(state bitmap.Bitmap, n int) {
 	// are marked done in the state. If so, load those chunks.
 	go func() {
 		for chunkIdx := range l.chunks {
-			if state.Get(chunkIdx) {
+			if state.get(chunkIdx) {
 				ch <- chunkIdx
 			}
 		}
@@ -378,7 +376,7 @@ func (l *sparseFileLoader) preloadChunks(state bitmap.Bitmap, n int) {
 	}()
 }
 
-func (l *sparseFileLoader) stateFromReader(r io.Reader) (bitmap.Bitmap, error) {
+func (l *sparseFileLoader) stateFromReader(r io.Reader) (bitmap, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
