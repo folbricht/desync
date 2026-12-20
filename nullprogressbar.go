@@ -1,6 +1,6 @@
 package desync
 
-// NullProgressBar wraps https://github.com/cheggaaa/pb and is used when we don't want to show a progressbar.
+// NullProgressBar is used when we don't want to show a progressbar.
 type NullProgressBar struct {
 }
 
