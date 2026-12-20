@@ -113,9 +113,9 @@ jobs:
       # Runs errcheck, govet, ineffassign, staticcheck and unused; see
       # .golangci.yml for what is enabled and why.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.12
+          version: v2.15
 
       # The reference under docs/cli is generated, so it can only be wrong by
       # being stale. Regenerating and diffing is what keeps it honest.
