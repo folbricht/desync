@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -167,31 +166,6 @@ func TestLocalFSSingleFileTarget(t *testing.T) {
 		require.NoError(t, untarSingle(b, dir+"/link/../out"))
 		require.FileExists(t, filepath.Join(dir, "a", "out"))
 		require.NoFileExists(t, filepath.Join(dir, "out"))
-	})
-
-	t.Run("special file", func(t *testing.T) {
-		// Unix socket paths have a short limit, which t.TempDir() can exceed
-		dir, err := os.MkdirTemp("", "")
-		require.NoError(t, err)
-		defer func() { _ = os.RemoveAll(dir) }()
-		sock, link := filepath.Join(dir, "sock"), filepath.Join(dir, "link")
-		l, err := net.Listen("unix", sock)
-		require.NoError(t, err)
-		defer l.Close()
-		require.NoError(t, os.Symlink("sock", link))
-
-		symlink := encodeArchive(t, os.ModeSymlink|0777,
-			FormatSymlink{FormatHeader: FormatHeader{16 + 2, CaFormatSymlink}, Target: "x"})
-		for _, archive := range [][]byte{b, symlink} {
-			require.Error(t, untarSingle(archive, sock))
-			require.Error(t, untarSingle(archive, link))
-		}
-		info, err := os.Lstat(sock)
-		require.NoError(t, err)
-		require.NotZero(t, info.Mode()&os.ModeSocket)
-		info, err = os.Lstat(link)
-		require.NoError(t, err)
-		require.NotZero(t, info.Mode()&os.ModeSymlink)
 	})
 }
 

@@ -151,15 +151,17 @@ func (fs *LocalFS) singleNodeRoot() (*os.Root, string, error) {
 // createSingleNode writes the only node of an archive that has no directory. It
 // takes the place of Root, which is a path given by the user and may exist:
 //
-//   - A file, or a symlink that doesn't lead to a special file, is replaced.
-//   - A device is only replaced by a device. Other special files never are.
-//   - A directory is replaced if it's empty.
+//   - Something of the same type, a file, symlink or device, is replaced.
+//   - An empty directory is replaced.
+//   - Anything else is an error. Symlinks are not followed to find out what they
+//     lead to, a file doesn't replace one either way.
 //
+// The type of the node is typ, 0 for a file, os.ModeSymlink or os.ModeDevice.
 // The create function is given a temporary name in the parent directory of Root,
 // which is then renamed. Nothing before that has an effect on Root, and the rename
 // either replaces it or doesn't. The exception is an empty directory, which can't
 // be replaced by renaming and is removed right before.
-func (fs *LocalFS) createSingleNode(isDevice bool, create func(r *os.Root, name string) error) error {
+func (fs *LocalFS) createSingleNode(typ os.FileMode, create func(r *os.Root, name string) error) error {
 	r, name, err := fs.singleNodeRoot()
 	if err != nil {
 		return err
@@ -170,7 +172,7 @@ func (fs *LocalFS) createSingleNode(isDevice bool, create func(r *os.Root, name 
 	exists := err == nil
 	if exists {
 		existing = info.Mode()
-		if err := fs.checkReplace(r, name, existing, isDevice); err != nil {
+		if err := fs.checkReplace(r, name, existing, typ); err != nil {
 			return err
 		}
 	} else if !os.IsNotExist(err) {
@@ -207,32 +209,25 @@ func (fs *LocalFS) createSingleNode(isDevice bool, create func(r *os.Root, name 
 }
 
 // checkReplace returns an error if what is at Root, called name in its parent
-// directory, isn't to be replaced. See createSingleNode.
-func (fs *LocalFS) checkReplace(r *os.Root, name string, mode os.FileMode, isDevice bool) error {
-	switch {
-	case mode.IsDir():
-		// Best-effort, a directory that has something in it can't be removed later
-		// either. But that's only after everything was extracted.
-		if d, err := r.Open(name); err == nil {
-			names, _ := d.Readdirnames(1)
-			_ = d.Close()
-			if len(names) > 0 {
-				return fmt.Errorf("%s exists and is a directory that is not empty", fs.Root)
-			}
+// directory, isn't to be replaced by a node of type typ. See createSingleNode.
+func (fs *LocalFS) checkReplace(r *os.Root, name string, existing, typ os.FileMode) error {
+	if !existing.IsDir() {
+		// Block and character devices are the same here
+		if existing.Type()&^os.ModeCharDevice != typ {
+			return fmt.Errorf("%s exists and is a different type of file than in the archive", fs.Root)
 		}
 		return nil
-	case mode&os.ModeSymlink != 0:
-		// The likes of /dev/stdout. A symlink to a directory or to nowhere is fine.
-		info, err := os.Stat(fs.Root)
-		if err != nil || info.IsDir() {
-			return nil
+	}
+	// Best-effort, a directory that has something in it can't be removed later
+	// either. But that's only after everything was extracted.
+	if d, err := r.Open(name); err == nil {
+		names, _ := d.Readdirnames(1)
+		_ = d.Close()
+		if len(names) > 0 {
+			return fmt.Errorf("%s exists and is a directory that is not empty", fs.Root)
 		}
-		mode = info.Mode()
 	}
-	if mode.IsRegular() || (isDevice && mode&os.ModeDevice != 0) {
-		return nil
-	}
-	return fmt.Errorf("%s exists and is not a regular file", fs.Root)
+	return nil
 }
 
 // Close applies any outstanding directory metadata on a best-effort basis and
@@ -357,7 +352,7 @@ func (fs *LocalFS) CreateDir(n NodeDirectory) error {
 
 func (fs *LocalFS) CreateFile(n NodeFile) error {
 	if n.Name == "." {
-		return fs.createSingleNode(false, func(r *os.Root, name string) error {
+		return fs.createSingleNode(0, func(r *os.Root, name string) error {
 			n.Name = name
 			return fs.writeFile(r, n)
 		})
@@ -410,7 +405,7 @@ func (fs *LocalFS) writeFile(r *os.Root, n NodeFile) error {
 
 func (fs *LocalFS) CreateSymlink(n NodeSymlink) error {
 	if n.Name == "." {
-		return fs.createSingleNode(false, func(r *os.Root, name string) error {
+		return fs.createSingleNode(os.ModeSymlink, func(r *os.Root, name string) error {
 			n.Name = name
 			return fs.writeSymlink(r, n)
 		})
