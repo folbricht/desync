@@ -41,6 +41,7 @@ func TestLocalFSSingleFile(t *testing.T) {
 	for name, prepare := range map[string]func(target string) error{
 		"new":            func(string) error { return nil },
 		"existing file":  func(target string) error { return os.WriteFile(target, []byte("previous"), 0644) },
+		"read-only file": func(target string) error { return os.WriteFile(target, []byte("previous"), 0444) },
 		"empty dir":      func(target string) error { return os.Mkdir(target, 0755) },
 		"missing parent": func(target string) error { return os.Remove(filepath.Dir(target)) },
 	} {
@@ -207,6 +208,13 @@ func TestLocalFSSingleFileFailure(t *testing.T) {
 	content, err := os.ReadFile(target)
 	require.NoError(t, err)
 	require.Equal(t, "previous", string(content))
+
+	// Same for an empty directory
+	require.NoError(t, os.Remove(target))
+	require.NoError(t, os.Mkdir(target, 0755))
+	require.Error(t, untarSingle(b[:len(b)-2], target))
+	require.DirExists(t, target)
+
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)

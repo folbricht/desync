@@ -54,7 +54,7 @@ func xattrWriteError(name string, err error) error {
 	return fmt.Errorf("%s: %w", name, err)
 }
 
-// setXattrs applies extended attributes to a regular file or directory using
+// setXattrs applies extended attributes to a directory using
 // an fd opened through the root handle, so that no symlink in the path can be
 // followed.
 func (fs *LocalFS) setXattrs(r *os.Root, name string, xattrs Xattrs) error {
@@ -66,6 +66,11 @@ func (fs *LocalFS) setXattrs(r *os.Root, name string, xattrs Xattrs) error {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	defer f.Close()
+	return setFileXattrs(f, name, xattrs)
+}
+
+// setFileXattrs applies extended attributes to an open file or directory.
+func setFileXattrs(f *os.File, name string, xattrs Xattrs) error {
 	for key, value := range xattrs {
 		if err := xattr.FSet(f, key, []byte(value)); err != nil {
 			return xattrWriteError(name, err)
@@ -145,11 +150,28 @@ func (fs *LocalFS) SetFilePermissions(n NodeFile) error {
 	}
 
 	if !fs.opts.NoSameOwner {
+		skip, err := fs.skipXattrs(n.Name, n.Xattrs)
+		if err != nil {
+			return err
+		}
+		// The attributes are set after the owner, since changing that drops file
+		// capabilities. But the file has to be opened before, only its owner has
+		// access at this point and even root may not have the capability to
+		// ignore that.
+		var f *os.File
+		if !skip {
+			if f, err = r.Open(n.Name); err != nil {
+				return fmt.Errorf("%s: %w", n.Name, err)
+			}
+			defer f.Close()
+		}
 		if err := r.Chown(n.Name, n.UID, n.GID); err != nil {
 			return fmt.Errorf("%s: %w", n.Name, err)
 		}
-		if err := fs.setXattrs(r, n.Name, n.Xattrs); err != nil {
-			return err
+		if !skip {
+			if err := setFileXattrs(f, n.Name, n.Xattrs); err != nil {
+				return err
+			}
 		}
 	}
 	if !fs.opts.NoSamePermissions {

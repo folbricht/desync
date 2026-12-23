@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -166,14 +167,22 @@ func (fs *LocalFS) createSingleNode(create func(r *os.Root, name string) error) 
 			info = t
 		}
 	}
+	// Renaming replaces an existing file, but not a directory. And not a read-only
+	// file on Windows, while that can be removed.
+	remove := err == nil && (info.IsDir() || runtime.GOOS == "windows")
 	switch {
 	case os.IsNotExist(err):
 	case err != nil:
 		return fmt.Errorf("%s: %w", fs.Root, err)
 	case info.IsDir():
-		// Fails if there is anything in it
-		if err := r.Remove(name); err != nil {
-			return fmt.Errorf("%s: %w", fs.Root, err)
+		// Removing it would fail if there's anything in it, but that is only
+		// done at the end. Find out before extracting everything.
+		if d, err := r.Open(name); err == nil {
+			names, _ := d.Readdirnames(1)
+			_ = d.Close()
+			if len(names) > 0 {
+				return fmt.Errorf("%s exists and is a directory that is not empty", fs.Root)
+			}
 		}
 	case info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0:
 	default:
@@ -184,6 +193,12 @@ func (fs *LocalFS) createSingleNode(create func(r *os.Root, name string) error) 
 	if err := create(r, tmp); err != nil {
 		_ = r.Remove(tmp)
 		return err
+	}
+	if remove {
+		if err := r.Remove(name); err != nil {
+			_ = r.Remove(tmp)
+			return fmt.Errorf("%s: %w", fs.Root, err)
+		}
 	}
 	if err := r.Rename(tmp, name); err != nil {
 		_ = r.Remove(tmp)
