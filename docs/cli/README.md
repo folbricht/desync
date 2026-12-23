@@ -95,8 +95,8 @@ Not all options apply to all commands.
 | `--seed-dir <dir>` | Specifies a directory containing seed files and their indexes for `extract`. Each index file (`*.caibx`) needs a matching blob without the extension. |
 | `-k` / `--in-place` | Keep partially assembled files in place when `extract` fails or is interrupted. Also use this option to write to block devices. |
 | `--print-stats` | Print extraction statistics (`extract`) or chunking statistics (`make`) to stderr. |
-| `--skip-invalid-seeds` | Skip seeds with invalid chunks instead of failing. |
-| `--regenerate-invalid-seeds` | Regenerate seed indexes when invalid chunks are found. |
+| `--skip-invalid-seeds` | Skip seeds with invalid chunks or a corrupted index instead of failing. |
+| `--regenerate-invalid-seeds` | Regenerate seed indexes that are corrupted or have invalid chunks. |
 
 **Chunking and archive options:**
 

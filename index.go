@@ -43,19 +43,29 @@ func chunkRangeLength(chunks []IndexChunk) uint64 {
 }
 
 // IndexFromReader parses a caibx structure (from a reader) and returns a populated Caibx
-// object
+// object. It returns IndexInvalid if the data was read but isn't a valid index.
 func IndexFromReader(r io.Reader) (c Index, err error) {
-	d := NewFormatDecoder(bufio.NewReader(r))
+	er := &errorRecorder{r: r}
+	d := NewFormatDecoder(bufio.NewReader(er))
+
+	// Tell bad content from a failure to read it
+	invalid := func(err error) error {
+		if er.err != nil {
+			return err
+		}
+		return IndexInvalid{Err: err}
+	}
+
 	var ok bool
 	// Read the index
 	e, err := d.Next()
 	if err != nil {
-		return c, fmt.Errorf("reading index: %w", err)
+		return c, invalid(fmt.Errorf("reading index: %w", err))
 	}
 
 	c.Index, ok = e.(FormatIndex)
 	if !ok {
-		return c, errors.New("input is not an index file")
+		return c, invalid(errors.New("input is not an index file"))
 	}
 
 	// Ensure the algorithm the library uses matches that of the index file
@@ -73,11 +83,11 @@ func IndexFromReader(r io.Reader) (c Index, err error) {
 	// Read the table
 	e, err = d.Next()
 	if err != nil {
-		return c, fmt.Errorf("reading chunk table: %w", err)
+		return c, invalid(fmt.Errorf("reading chunk table: %w", err))
 	}
 	table, ok := e.(FormatTable)
 	if !ok {
-		return c, errors.New("index table not found in input")
+		return c, invalid(errors.New("index table not found in input"))
 	}
 
 	// Convert the chunk table into a different format for easier use
@@ -91,10 +101,25 @@ func IndexFromReader(r io.Reader) (c Index, err error) {
 		// Check the max size of the chunk only. The min apparently doesn't apply
 		// to the last chunk.
 		if c.Chunks[i].Size > c.Index.ChunkSizeMax {
-			return c, fmt.Errorf("chunk size %d is larger than maximum %d", c.Chunks[i].Size, c.Index.ChunkSizeMax)
+			return c, invalid(fmt.Errorf("chunk size %d is larger than maximum %d", c.Chunks[i].Size, c.Index.ChunkSizeMax))
 		}
 	}
 	return
+}
+
+// errorRecorder keeps the error, other than io.EOF, that reading from r failed
+// with.
+type errorRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errorRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
 }
 
 // WriteTo writes the index and chunk table into a stream
