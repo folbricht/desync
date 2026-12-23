@@ -1,6 +1,7 @@
 package desync
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
@@ -104,20 +105,33 @@ func (fs *LocalFS) openWriteRoot(dir string) {
 	fs.wroot, fs.wErr = os.OpenRoot(dir)
 }
 
-// writeRootFor returns the handle to write the node called name with, and the
-// name of the node relative to that handle. They only differ from writeRoot()
-// and name for an archive that consists of a single file, symlink or device.
-// Such a node is called "." and takes the place of Root, which can only be done
-// from the parent directory.
-func (fs *LocalFS) writeRootFor(name string) (*os.Root, string, error) {
-	if name != "." {
-		// The handle isn't confined to Root after a single node, so nothing
-		// else can be allowed to use it.
-		if fs.singleNode {
-			return nil, "", InvalidFormat{Msg: fmt.Sprintf("entry %q is not in a directory", name)}
-		}
-		r, err := fs.writeRoot()
-		return r, name, err
+// treeRoot returns the handle to write an entry of a directory tree with. The
+// handle isn't confined to Root after a single node, so nothing else can be
+// allowed to use it then.
+func (fs *LocalFS) treeRoot(name string) (*os.Root, error) {
+	if fs.singleNode {
+		return nil, InvalidFormat{Msg: fmt.Sprintf("entry %q is not in a directory", name)}
+	}
+	return fs.writeRoot()
+}
+
+// singleNodeRoot opens the parent directory of Root, for an archive that consists
+// of a single file, symlink or device. Such a node is called "." and takes the
+// place of Root. Returns the handle and the name of Root relative to it.
+func (fs *LocalFS) singleNodeRoot() (*os.Root, string, error) {
+	target := fs.Root
+	for len(target) > 0 && os.IsPathSeparator(target[len(target)-1]) {
+		target = target[:len(target)-1]
+	}
+	// The parent is used as it is. Cleaning the path would remove ".." elements
+	// along with what's in front of them, which is wrong if that's a symlink.
+	dir, name := filepath.Split(target)
+	switch name {
+	case "", ".", "..":
+		return nil, "", fmt.Errorf("%q can't be replaced with a file, the archive doesn't contain a directory", fs.Root)
+	}
+	if dir == "" {
+		dir = "."
 	}
 
 	// Has to be the first and only node, Root is a directory otherwise
@@ -125,18 +139,57 @@ func (fs *LocalFS) writeRootFor(name string) (*os.Root, string, error) {
 	fs.wonce.Do(func() {
 		first = true
 		fs.singleNode = true
-		// Absolute since the last element of a path like ".." isn't a name
-		var target string
-		if target, fs.wErr = filepath.Abs(fs.Root); fs.wErr != nil {
-			return
-		}
-		name = filepath.Base(target)
-		fs.openWriteRoot(filepath.Dir(target))
+		fs.openWriteRoot(dir)
 	})
 	if !first {
 		return nil, "", InvalidFormat{Msg: "more than one root entry in archive"}
 	}
 	return fs.wroot, name, fs.wErr
+}
+
+// createSingleNode writes the only node of an archive that has no directory. The
+// create function is given a temporary name in the parent directory of Root. That
+// is renamed once complete, so what's been at Root is kept if there's a failure.
+func (fs *LocalFS) createSingleNode(create func(r *os.Root, name string) error) error {
+	r, name, err := fs.singleNodeRoot()
+	if err != nil {
+		return err
+	}
+
+	// This is the target given by the user, not something from an earlier
+	// extraction. Only replace what can reasonably be meant to be replaced.
+	info, err := r.Lstat(name)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Replaced, unless it leads to something special like /dev/stdout does.
+		// One that leads nowhere is fine.
+		if t, err := os.Stat(fs.Root); err == nil && !t.IsDir() {
+			info = t
+		}
+	}
+	switch {
+	case os.IsNotExist(err):
+	case err != nil:
+		return fmt.Errorf("%s: %w", fs.Root, err)
+	case info.IsDir():
+		// Fails if there is anything in it
+		if err := r.Remove(name); err != nil {
+			return fmt.Errorf("%s: %w", fs.Root, err)
+		}
+	case info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0:
+	default:
+		return fmt.Errorf("%s exists and is not a regular file", fs.Root)
+	}
+
+	tmp := ".tmp-untar" + rand.Text()
+	if err := create(r, tmp); err != nil {
+		_ = r.Remove(tmp)
+		return err
+	}
+	if err := r.Rename(tmp, name); err != nil {
+		_ = r.Remove(tmp)
+		return fmt.Errorf("%s: %w", fs.Root, err)
+	}
+	return nil
 }
 
 // Close applies any outstanding directory metadata on a best-effort basis and
@@ -212,10 +265,7 @@ func (fs *LocalFS) applyDirMetadata(n NodeDirectory) error {
 }
 
 func (fs *LocalFS) CreateDir(n NodeDirectory) error {
-	if fs.singleNode {
-		return InvalidFormat{Msg: fmt.Sprintf("directory %q after the end of the archive", n.Name)}
-	}
-	r, err := fs.writeRoot()
+	r, err := fs.treeRoot(n.Name)
 	if err != nil {
 		return err
 	}
@@ -263,31 +313,45 @@ func (fs *LocalFS) CreateDir(n NodeDirectory) error {
 }
 
 func (fs *LocalFS) CreateFile(n NodeFile) error {
-	r, name, err := fs.writeRootFor(n.Name)
+	if n.Name == "." {
+		return fs.createSingleNode(func(r *os.Root, name string) error {
+			n.Name = name
+			return fs.writeFile(r, n)
+		})
+	}
+
+	r, err := fs.treeRoot(n.Name)
 	if err != nil {
 		return err
 	}
-	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err
 	}
 
-	remove := r.RemoveAll
-	if fs.singleNode {
-		// This is the target given by the user. Don't delete everything in it
-		// should that be a directory.
-		remove = r.Remove
-	}
-	if err := remove(n.Name); err != nil && !os.IsNotExist(err) {
+	if err := r.RemoveAll(n.Name); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("%s: %w", n.Name, err)
 	}
-	f, err := r.OpenFile(n.Name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+	return fs.writeFile(r, n)
+}
+
+// writeFile creates a file, which must not exist yet, with its content and metadata.
+func (fs *LocalFS) writeFile(r *os.Root, n NodeFile) error {
+	// The mode from the archive is applied last. Don't let anyone else open the
+	// file before that, it may not be meant for them.
+	mode := os.FileMode(0600)
+	if fs.opts.NoSamePermissions {
+		mode = 0666
+	}
+	f, err := r.OpenFile(n.Name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 	if err != nil {
 		return fmt.Errorf("%s: %w", n.Name, err)
 	}
 	defer f.Close()
 	if _, err = io.Copy(f, n.Data); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 
@@ -302,11 +366,17 @@ func (fs *LocalFS) CreateFile(n NodeFile) error {
 }
 
 func (fs *LocalFS) CreateSymlink(n NodeSymlink) error {
-	r, name, err := fs.writeRootFor(n.Name)
+	if n.Name == "." {
+		return fs.createSingleNode(func(r *os.Root, name string) error {
+			n.Name = name
+			return fs.writeSymlink(r, n)
+		})
+	}
+
+	r, err := fs.treeRoot(n.Name)
 	if err != nil {
 		return err
 	}
-	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err
@@ -315,6 +385,11 @@ func (fs *LocalFS) CreateSymlink(n NodeSymlink) error {
 	if err := r.Remove(n.Name); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("%s: %w", n.Name, err)
 	}
+	return fs.writeSymlink(r, n)
+}
+
+// writeSymlink creates a symlink, which must not exist yet, with its metadata.
+func (fs *LocalFS) writeSymlink(r *os.Root, n NodeSymlink) error {
 	// The target is stored verbatim (an archive may legitimately contain
 	// absolute or relative symlinks, same as GNU tar/casync). It is never
 	// followed during extraction: subsequent operations go through os.Root,

@@ -214,11 +214,17 @@ func verifyDeviceNode(r *os.Root, n NodeDevice) error {
 }
 
 func (fs *LocalFS) CreateDevice(n NodeDevice) error {
-	r, name, err := fs.writeRootFor(n.Name)
+	if n.Name == "." {
+		return fs.createSingleNode(func(r *os.Root, name string) error {
+			n.Name = name
+			return fs.writeDevice(r, n)
+		})
+	}
+
+	r, err := fs.treeRoot(n.Name)
 	if err != nil {
 		return err
 	}
-	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err
@@ -228,6 +234,21 @@ func (fs *LocalFS) CreateDevice(n NodeDevice) error {
 		return fmt.Errorf("%s: %w", n.Name, err)
 	}
 
+	return fs.writeDevice(r, n)
+}
+
+// deviceMode returns the mode to create a device node with. As with files, the
+// permissions from the archive are applied last.
+func (fs *LocalFS) deviceMode(n NodeDevice) uint32 {
+	mode := FilemodeToStatMode(n.Mode)
+	if fs.opts.NoSamePermissions {
+		return mode | 0666
+	}
+	return mode&^0777 | 0600
+}
+
+// writeDevice creates a device node, which must not exist yet, with its metadata.
+func (fs *LocalFS) writeDevice(r *os.Root, n NodeDevice) error {
 	// os.Root has no Mknod. createDeviceNode is implemented per platform but
 	// always confines the operation to the extraction root.
 	if err := fs.createDeviceNode(r, n); err != nil {
