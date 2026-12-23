@@ -148,45 +148,33 @@ func (fs *LocalFS) singleNodeRoot() (*os.Root, string, error) {
 	return fs.wroot, name, fs.wErr
 }
 
-// createSingleNode writes the only node of an archive that has no directory. The
-// create function is given a temporary name in the parent directory of Root. That
-// is renamed once complete, so what's been at Root is kept if there's a failure.
-func (fs *LocalFS) createSingleNode(create func(r *os.Root, name string) error) error {
+// createSingleNode writes the only node of an archive that has no directory. It
+// takes the place of Root, which is a path given by the user and may exist:
+//
+//   - A file, or a symlink that doesn't lead to a special file, is replaced.
+//   - A device is only replaced by a device. Other special files never are.
+//   - A directory is replaced if it's empty.
+//
+// The create function is given a temporary name in the parent directory of Root,
+// which is then renamed. Nothing before that has an effect on Root, and the rename
+// either replaces it or doesn't. The exception is an empty directory, which can't
+// be replaced by renaming and is removed right before.
+func (fs *LocalFS) createSingleNode(isDevice bool, create func(r *os.Root, name string) error) error {
 	r, name, err := fs.singleNodeRoot()
 	if err != nil {
 		return err
 	}
 
-	// This is the target given by the user, not something from an earlier
-	// extraction. Only replace what can reasonably be meant to be replaced.
+	var existing os.FileMode
 	info, err := r.Lstat(name)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
-		// Replaced, unless it leads to something special like /dev/stdout does.
-		// One that leads nowhere is fine.
-		if t, err := os.Stat(fs.Root); err == nil && !t.IsDir() {
-			info = t
+	exists := err == nil
+	if exists {
+		existing = info.Mode()
+		if err := fs.checkReplace(r, name, existing, isDevice); err != nil {
+			return err
 		}
-	}
-	// Renaming replaces an existing file, but not a directory. And not a read-only
-	// file on Windows, while that can be removed.
-	remove := err == nil && (info.IsDir() || runtime.GOOS == "windows")
-	switch {
-	case os.IsNotExist(err):
-	case err != nil:
+	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("%s: %w", fs.Root, err)
-	case info.IsDir():
-		// Removing it would fail if there's anything in it, but that is only
-		// done at the end. Find out before extracting everything.
-		if d, err := r.Open(name); err == nil {
-			names, _ := d.Readdirnames(1)
-			_ = d.Close()
-			if len(names) > 0 {
-				return fmt.Errorf("%s exists and is a directory that is not empty", fs.Root)
-			}
-		}
-	case info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0:
-	default:
-		return fmt.Errorf("%s exists and is not a regular file", fs.Root)
 	}
 
 	tmp := ".tmp-untar" + rand.Text()
@@ -194,17 +182,57 @@ func (fs *LocalFS) createSingleNode(create func(r *os.Root, name string) error) 
 		_ = r.Remove(tmp)
 		return err
 	}
-	if remove {
-		if err := r.Remove(name); err != nil {
-			_ = r.Remove(tmp)
-			return fmt.Errorf("%s: %w", fs.Root, err)
-		}
+
+	// Renaming doesn't replace a read-only file on Windows
+	readOnly := runtime.GOOS == "windows" && exists && existing.IsRegular() && existing&0200 == 0
+	if readOnly {
+		_ = r.Chmod(name, existing|0200)
 	}
-	if err := r.Rename(tmp, name); err != nil {
+	if exists && existing.IsDir() {
+		err = r.Remove(name)
+	} else {
+		err = nil
+	}
+	if err == nil {
+		err = r.Rename(tmp, name)
+	}
+	if err != nil {
+		if readOnly {
+			_ = r.Chmod(name, existing)
+		}
 		_ = r.Remove(tmp)
 		return fmt.Errorf("%s: %w", fs.Root, err)
 	}
 	return nil
+}
+
+// checkReplace returns an error if what is at Root, called name in its parent
+// directory, isn't to be replaced. See createSingleNode.
+func (fs *LocalFS) checkReplace(r *os.Root, name string, mode os.FileMode, isDevice bool) error {
+	switch {
+	case mode.IsDir():
+		// Best-effort, a directory that has something in it can't be removed later
+		// either. But that's only after everything was extracted.
+		if d, err := r.Open(name); err == nil {
+			names, _ := d.Readdirnames(1)
+			_ = d.Close()
+			if len(names) > 0 {
+				return fmt.Errorf("%s exists and is a directory that is not empty", fs.Root)
+			}
+		}
+		return nil
+	case mode&os.ModeSymlink != 0:
+		// The likes of /dev/stdout. A symlink to a directory or to nowhere is fine.
+		info, err := os.Stat(fs.Root)
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		mode = info.Mode()
+	}
+	if mode.IsRegular() || (isDevice && mode&os.ModeDevice != 0) {
+		return nil
+	}
+	return fmt.Errorf("%s exists and is not a regular file", fs.Root)
 }
 
 // Close applies any outstanding directory metadata on a best-effort basis and
@@ -329,7 +357,7 @@ func (fs *LocalFS) CreateDir(n NodeDirectory) error {
 
 func (fs *LocalFS) CreateFile(n NodeFile) error {
 	if n.Name == "." {
-		return fs.createSingleNode(func(r *os.Root, name string) error {
+		return fs.createSingleNode(false, func(r *os.Root, name string) error {
 			n.Name = name
 			return fs.writeFile(r, n)
 		})
@@ -382,7 +410,7 @@ func (fs *LocalFS) writeFile(r *os.Root, n NodeFile) error {
 
 func (fs *LocalFS) CreateSymlink(n NodeSymlink) error {
 	if n.Name == "." {
-		return fs.createSingleNode(func(r *os.Root, name string) error {
+		return fs.createSingleNode(false, func(r *os.Root, name string) error {
 			n.Name = name
 			return fs.writeSymlink(r, n)
 		})

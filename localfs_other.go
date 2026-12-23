@@ -237,7 +237,7 @@ func verifyDeviceNode(r *os.Root, n NodeDevice) error {
 
 func (fs *LocalFS) CreateDevice(n NodeDevice) error {
 	if n.Name == "." {
-		return fs.createSingleNode(func(r *os.Root, name string) error {
+		return fs.createSingleNode(true, func(r *os.Root, name string) error {
 			n.Name = name
 			return fs.writeDevice(r, n)
 		})
