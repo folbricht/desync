@@ -3,8 +3,10 @@
 package main
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -29,6 +31,68 @@ func TestUntarCommand(t *testing.T) {
 			require.NoError(t, runCommand(newUntarCommand, append(args, out)...))
 			require.Equal(t, expected, readTree(t, out))
 		})
+	}
+}
+
+// An archive made from a single file doesn't have the name of it, but there has to
+// be one in a tar archive.
+func TestUntarCommandSingleFileGnuTar(t *testing.T) {
+	dir := t.TempDir()
+	src, store := filepath.Join(dir, "src"), filepath.Join(dir, "store")
+	require.NoError(t, os.WriteFile(src, []byte("hello"), 0644))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink("target", link))
+	require.NoError(t, os.Mkdir(store, 0755))
+
+	catar, caidx := filepath.Join(dir, "a.txt.catar"), filepath.Join(dir, "b.txt.caidx")
+	linkCatar := filepath.Join(dir, "c.catar")
+	require.NoError(t, runCommand(newTarCommand, catar, src))
+	require.NoError(t, runCommand(newTarCommand, linkCatar, link))
+	require.NoError(t, runCommand(newTarCommand, "-i", "-s", store, caidx, src))
+
+	for _, test := range []struct {
+		name     string
+		args     []string
+		expected string
+		typ      byte
+		content  string
+	}{
+		{"archive", []string{catar}, "a.txt", tar.TypeReg, "hello"},
+		{"index", []string{"-i", "-s", store, caidx}, "b.txt", tar.TypeReg, "hello"},
+		{"symlink", []string{linkCatar}, "c", tar.TypeSymlink, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out.tar")
+			require.NoError(t, runCommand(newUntarCommand, append([]string{"--output-format=gnu-tar"}, append(test.args, out)...)...))
+			f, err := os.Open(out)
+			require.NoError(t, err)
+			defer f.Close()
+			r := tar.NewReader(f)
+			h, err := r.Next()
+			require.NoError(t, err)
+			require.Equal(t, test.expected, h.Name)
+			require.Equal(t, test.typ, h.Typeflag)
+			b, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, test.content, string(b))
+			_, err = r.Next()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+func TestSingleFileName(t *testing.T) {
+	for input, expected := range map[string]string{
+		"file.txt.catar":                        "file.txt",
+		"/some/dir/file.caidx":                  "file",
+		"no-extension":                          "no-extension",
+		"https://host/path/file.caidx?token=ab": "file",
+		"https://host":                          "file",
+		"-":                                     "file",
+		".catar":                                "file",
+		"...catar":                              "file",
+	} {
+		require.Equal(t, expected, singleFileName(input), input)
 	}
 }
 

@@ -12,6 +12,10 @@ The input is either a catar archive, or a caidx index file (with -i and -s).
 By default, the catar archive is extracted to local disk. Using --output-format=gnu-tar,
 the output can be set to GNU tar, either an archive or STDOUT with '-'.
 
+An archive can also consist of a single file, which is then written to the target
+itself. With --output-format=gnu-tar, it's named after the input without the .catar
+or .caidx extension.
+
 
 ```
 desync untar <catar|index> <target> [flags]

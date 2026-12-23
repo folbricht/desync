@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"strings"
 
 	"github.com/folbricht/desync"
 	"github.com/spf13/cobra"
@@ -33,6 +37,10 @@ The input is either a catar archive, or a caidx index file (with -i and -s).
 
 By default, the catar archive is extracted to local disk. Using --output-format=gnu-tar,
 the output can be set to GNU tar, either an archive or STDOUT with '-'.
+
+An archive can also consist of a single file, which is then written to the target
+itself. With --output-format=gnu-tar, it's named after the input without the .catar
+or .caidx extension.
 `,
 		Example: `  desync untar docs.catar /tmp/documents
   desync untar -s http://192.168.1.1/ -c /path/to/local -i docs.caidx /tmp/documents`,
@@ -86,6 +94,7 @@ func runUntar(ctx context.Context, opt untarOptions, args []string) (err error) 
 			defer closeInto(w, &err)
 		}
 		gtar := desync.NewTarWriter(w)
+		gtar.RootName = singleFileName(input)
 		// Closing is what writes the padding and the end-of-archive blocks,
 		// so a failure here leaves a truncated archive behind. It has to
 		// happen before the file below it is closed, which the defer order
@@ -134,6 +143,27 @@ func runUntar(ctx context.Context, opt untarOptions, args []string) (err error) 
 	}
 
 	return desync.UnTarIndex(ctx, fs, index, s, workers, desync.NewProgressBar("Unpacking "))
+}
+
+// singleFileName returns the name for the content of an archive that was made from
+// a single file, which isn't in the archive itself. It's derived from the location
+// of the catar or index.
+func singleFileName(input string) string {
+	name := filepath.Base(input)
+	if strings.Contains(input, "://") {
+		name = ""
+		if u, err := url.Parse(input); err == nil {
+			name = path.Base(u.Path)
+		}
+	}
+	for _, ext := range []string{".catar", ".caidx"} {
+		name = strings.TrimSuffix(name, ext)
+	}
+	switch name {
+	case "", ".", "..", "-", "/": // Nothing to go by, like when reading from STDIN
+		return "file"
+	}
+	return name
 }
 
 // closeInto closes c, reporting a failure through err unless something has

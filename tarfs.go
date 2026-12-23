@@ -46,6 +46,11 @@ func paxRecordsToXattrs(r map[string]string) map[string]string {
 
 // TarWriter uses a GNU tar archive for tar/untar operations of a catar archive.
 type TarWriter struct {
+	// RootName is the name given to the entry of a catar archive that consists
+	// of just a file, symlink or device. Such an archive has no name for it, and
+	// without one here it's written as ".", which tar can't extract.
+	RootName string
+
 	w      *gnutar.Writer
 	format gnutar.Format
 }
@@ -55,7 +60,7 @@ var _ FilesystemWriter = TarWriter{}
 // NewTarFS initializes a new instance of a GNU tar archive that can be used
 // for catar archive tar/untar operations.
 func NewTarWriter(w io.Writer) TarWriter {
-	return TarWriter{gnutar.NewWriter(w), gnutar.FormatGNU}
+	return TarWriter{w: gnutar.NewWriter(w), format: gnutar.FormatGNU}
 }
 
 // formatFor returns the format of the header for an entry with the given
@@ -66,6 +71,14 @@ func (fs TarWriter) formatFor(x Xattrs) gnutar.Format {
 		return gnutar.FormatPAX
 	}
 	return fs.format
+}
+
+// nodeName returns the name in the tar archive for anything but a directory.
+func (fs TarWriter) nodeName(name string) string {
+	if name == "." && fs.RootName != "" {
+		return fs.RootName
+	}
+	return name
 }
 
 // tarMode returns the permission, setuid, setgid and sticky bits as used in tar
@@ -92,7 +105,7 @@ func (fs TarWriter) CreateDir(n NodeDirectory) error {
 func (fs TarWriter) CreateFile(n NodeFile) error {
 	hdr := &gnutar.Header{
 		Typeflag:   gnutar.TypeReg,
-		Name:       n.Name,
+		Name:       fs.nodeName(n.Name),
 		Uid:        n.UID,
 		Gid:        n.GID,
 		Mode:       tarMode(n.Mode),
@@ -112,7 +125,7 @@ func (fs TarWriter) CreateSymlink(n NodeSymlink) error {
 	hdr := &gnutar.Header{
 		Typeflag:   gnutar.TypeSymlink,
 		Linkname:   n.Target,
-		Name:       n.Name,
+		Name:       fs.nodeName(n.Name),
 		Uid:        n.UID,
 		Gid:        n.GID,
 		Mode:       tarMode(n.Mode),
@@ -130,7 +143,7 @@ func (fs TarWriter) CreateDevice(n NodeDevice) error {
 	}
 	hdr := &gnutar.Header{
 		Typeflag:   typ,
-		Name:       n.Name,
+		Name:       fs.nodeName(n.Name),
 		Uid:        n.UID,
 		Gid:        n.GID,
 		Mode:       tarMode(n.Mode),
