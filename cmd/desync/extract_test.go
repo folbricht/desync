@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/folbricht/desync"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -220,4 +221,66 @@ func TestExtractInvalidRegenerationChunker(t *testing.T) {
 	err := runCommand(newExtractCommand, "--store", "testdata/blob1.store", "--seed", "testdata/blob1.caibx", "--regenerate-invalid-seeds",
 		"--index-regeneration-chunker", "fastcd", "testdata/blob1.caibx", filepath.Join(t.TempDir(), "out"))
 	require.ErrorContains(t, err, "unknown chunker 'fastcd'")
+}
+
+func TestExtractCorruptedSeedIndex(t *testing.T) {
+	blob, err := os.ReadFile("testdata/blob1")
+	require.NoError(t, err)
+	index, err := os.ReadFile("testdata/blob1.caibx")
+	require.NoError(t, err)
+
+	for name, content := range map[string][]byte{
+		"empty":            {},
+		"zeros":            make([]byte, len(index)),
+		"truncated header": index[:20],
+		"truncated table":  index[:len(index)/2],
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			seedIndex := filepath.Join(dir, "seed.caibx")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "seed"), blob, 0644))
+			require.NoError(t, os.WriteFile(seedIndex, content, 0644))
+			out := filepath.Join(t.TempDir(), "out")
+
+			for _, seedArgs := range [][]string{{"--seed", seedIndex}, {"--seed-dir", dir}} {
+				extract := func(store string, args ...string) error {
+					args = append(args, "--store", store, "testdata/blob1.caibx", out)
+					return runCommand(newExtractCommand, append(args, seedArgs...)...)
+				}
+
+				// Fails by default
+				var invalid desync.IndexInvalid
+				require.ErrorAs(t, extract("testdata/blob1.store"), &invalid)
+
+				// All chunks have to come from the regenerated seed
+				require.NoError(t, extract("testdata/empty.store", "--regenerate-invalid-seeds"))
+				got, err := os.ReadFile(out)
+				require.NoError(t, err)
+				require.Equal(t, blob, got)
+				require.NoError(t, os.Remove(out))
+
+				// Without the seed, all chunks have to come from the store
+				require.Error(t, extract("testdata/empty.store", "--skip-invalid-seeds"))
+				require.NoError(t, extract("testdata/blob1.store", "--skip-invalid-seeds"))
+				got, err = os.ReadFile(out)
+				require.NoError(t, err)
+				require.Equal(t, blob, got)
+				require.NoError(t, os.Remove(out))
+			}
+
+			// The index on disk is left alone
+			got, err := os.ReadFile(seedIndex)
+			require.NoError(t, err)
+			require.Equal(t, content, got)
+		})
+	}
+}
+
+func TestExtractMissingSeedIndex(t *testing.T) {
+	// Likely a mistake in the arguments, not something to skip or regenerate
+	for _, flag := range []string{"--regenerate-invalid-seeds", "--skip-invalid-seeds"} {
+		err := runCommand(newExtractCommand, "--store", "testdata/blob1.store", flag,
+			"--seed", filepath.Join(t.TempDir(), "missing.caibx")+":testdata/blob1", "testdata/blob1.caibx", filepath.Join(t.TempDir(), "out"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
 }

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"os"
 	"testing"
+	"testing/iotest"
 
 	"github.com/folbricht/desync/pkg/chunkers"
 	"github.com/stretchr/testify/assert"
@@ -203,4 +206,22 @@ func splitBlob(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+}
+
+func TestIndexInvalid(t *testing.T) {
+	in, err := os.ReadFile("testdata/index.caibx")
+	require.NoError(t, err)
+	truncated := in[:len(in)/2]
+
+	var invalid IndexInvalid
+	_, err = IndexFromReader(bytes.NewReader(nil))
+	require.ErrorAs(t, err, &invalid)
+	_, err = IndexFromReader(bytes.NewReader(truncated))
+	require.ErrorAs(t, err, &invalid)
+
+	// Failing to read the index says nothing about its content
+	r := io.MultiReader(bytes.NewReader(truncated), iotest.ErrReader(io.ErrUnexpectedEOF))
+	_, err = IndexFromReader(r)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.False(t, errors.As(err, &invalid))
 }

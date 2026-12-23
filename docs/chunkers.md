@@ -39,7 +39,7 @@ Two versions of a file only share chunks if they were cut the same way. Chunks f
 
 An index records the min, avg and max chunk sizes, but not the algorithm or its options. Keep them alongside the build that creates the indexes, and use them for every version.
 
-This matters when a seed's index has to be regenerated with `extract --regenerate-invalid-seeds`. The chunk sizes are taken from the seed's index, but the algorithm comes from `--index-regeneration-chunker`, which defaults to `buzhash`. Set it to the chunker the seed was made with. Chunker options can't be passed for regeneration, so only seeds made with the default options of their chunker can be regenerated to match. For `segmentaware`, that also means the seed file has to supply its own segments, as a catar file does.
+This matters when a seed's index has to be regenerated with `extract --regenerate-invalid-seeds`. The chunk sizes are taken from the seed's index, or from the index being extracted if the seed's index is corrupted and can't be read, but the algorithm comes from `--index-regeneration-chunker`, which defaults to `buzhash`. Set it to the chunker the seed was made with. Chunker options can't be passed for regeneration, so only seeds made with the default options of their chunker can be regenerated to match. For `segmentaware`, that also means the seed file has to supply its own segments, as a catar file does.
 
 Reading an index doesn't depend on how it was chunked. `extract`, `cat`, `mount-index` and `untar` work with indexes from any of these chunkers.
 

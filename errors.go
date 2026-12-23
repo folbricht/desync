@@ -61,6 +61,21 @@ func (e InvalidFormat) Error() string {
 	return fmt.Sprintf("invalid archive format : %s", e.Msg)
 }
 
+// IndexInvalid is returned when the content of an index can't be parsed, for
+// example because it is empty, truncated or otherwise corrupted. Failing to read
+// the index in the first place isn't reported as IndexInvalid.
+type IndexInvalid struct {
+	Err error
+}
+
+func (e IndexInvalid) Error() string {
+	return e.Err.Error()
+}
+
+func (e IndexInvalid) Unwrap() error {
+	return e.Err
+}
+
 // Interrupted is returned when a user interrupted a long-running operation, for
 // example by pressing Ctrl+C
 type Interrupted struct{}

@@ -23,7 +23,10 @@ If a seed is invalid, the extract operation is aborted by default. With
 --skip-invalid-seeds, invalid seeds are discarded and the extraction continues
 without them. Alternatively, --regenerate-invalid-seeds regenerates invalid
 seed indexes in memory from the available data; neither data nor indexes are
-changed on disk. Seeds are validated once before extraction begins. If a seed
+changed on disk. A seed index that can't be read because it's corrupted, for
+example empty or truncated, is an invalid seed as well. It's regenerated with
+the chunk sizes of the index to extract. A missing seed index is always an
+error. Seeds are validated once before extraction begins. If a seed
 file is modified while the extraction is running, the target is verified
 afterwards and chunks that don't match are taken from the store.
 
@@ -55,10 +58,10 @@ desync extract <index> <output> [flags]
   -k, --in-place[=true|false]                   extract the file in place and keep it in case of error
       --index-regeneration-chunker string       chunker to use for seed regeneration (default "buzhash")
       --print-stats[=true|false]                print extraction statistics to stdout when done
-      --regenerate-invalid-seeds[=true|false]   regenerate seed indexes with invalid chunks
+      --regenerate-invalid-seeds[=true|false]   regenerate seed indexes that are corrupted or have invalid chunks
       --seed strings                            seed indexes
       --seed-dir strings                        directory with seed index files
-      --skip-invalid-seeds[=true|false]         skip seeds with invalid chunks
+      --skip-invalid-seeds[=true|false]         skip seeds with invalid chunks or a corrupted index
   -s, --store strings                           source store(s)
   -t, --trust-insecure[=true|false]             trust invalid certificates
 ```

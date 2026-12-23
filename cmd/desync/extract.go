@@ -52,7 +52,10 @@ If a seed is invalid, the extract operation is aborted by default. With
 --skip-invalid-seeds, invalid seeds are discarded and the extraction continues
 without them. Alternatively, --regenerate-invalid-seeds regenerates invalid
 seed indexes in memory from the available data; neither data nor indexes are
-changed on disk. Seeds are validated once before extraction begins. If a seed
+changed on disk. A seed index that can't be read because it's corrupted, for
+example empty or truncated, is an invalid seed as well. It's regenerated with
+the chunk sizes of the index to extract. A missing seed index is always an
+error. Seeds are validated once before extraction begins. If a seed
 file is modified while the extraction is running, the target is verified
 afterwards and chunks that don't match are taken from the store.`,
 		Example: `  desync extract -s http://192.168.1.1/ -c /path/to/local file.caibx largefile.bin
@@ -69,8 +72,8 @@ afterwards and chunks that don't match are taken from the store.`,
 	flags.StringSliceVarP(&opt.stores, "store", "s", nil, "source store(s)")
 	flags.StringSliceVar(&opt.seeds, "seed", nil, "seed indexes")
 	flags.StringSliceVar(&opt.seedDirs, "seed-dir", nil, "directory with seed index files")
-	flags.BoolVar(&opt.skipInvalidSeeds, "skip-invalid-seeds", false, "skip seeds with invalid chunks")
-	flags.BoolVar(&opt.regenerateInvalidSeeds, "regenerate-invalid-seeds", false, "regenerate seed indexes with invalid chunks")
+	flags.BoolVar(&opt.skipInvalidSeeds, "skip-invalid-seeds", false, "skip seeds with invalid chunks or a corrupted index")
+	flags.BoolVar(&opt.regenerateInvalidSeeds, "regenerate-invalid-seeds", false, "regenerate seed indexes that are corrupted or have invalid chunks")
 	// TODO: pass chunker options too. Pretty sure all of that should be done per-seed, or stored as some extended info in .caibx.
 	flags.StringVar(&opt.indexRegenChunker, "index-regeneration-chunker", chunkers.DefaultChunkerName, "chunker to use for seed regeneration")
 	flags.StringVarP(&opt.cache, "cache", "c", "", "store to be used as cache")
@@ -127,18 +130,25 @@ func runExtract(ctx context.Context, opt extractOptions, args []string) error {
 		return err
 	}
 
+	// Seeds are regenerated with the chunk sizes in their index. If that can't be
+	// read, use those of the index to extract since chunks are unlikely to match
+	// with any other.
+	chunkerParams := chunkers.DefaultChunkerParams()
+	chunkerParams.Min = idx.Index.ChunkSizeMin
+	chunkerParams.Avg = idx.Index.ChunkSizeAvg
+	chunkerParams.Max = idx.Index.ChunkSizeMax
 	indexRegenSettings := desync.IndexRegenerationSettings{ChunkingSettings: chunkers.ChunkingSettings{
-		ChunkerName: opt.indexRegenChunker, ChunkerParams: chunkers.DefaultChunkerParams(),
+		ChunkerName: opt.indexRegenChunker, ChunkerParams: chunkerParams,
 	}}
 
 	// Build a list of seeds if any were given in the command line
-	seeds, err := readSeeds(outFile, opt.seeds, opt.cmdStoreOptions, indexRegenSettings)
+	seeds, err := readSeeds(ctx, outFile, opt, indexRegenSettings)
 	if err != nil {
 		return err
 	}
 
 	// Expand the list of seeds with all found in provided directories
-	dSeeds, err := readSeedDirs(outFile, inFile, opt.seedDirs, opt.cmdStoreOptions, indexRegenSettings)
+	dSeeds, err := readSeedDirs(ctx, outFile, inFile, opt, indexRegenSettings)
 	if err != nil {
 		return err
 	}
@@ -198,9 +208,31 @@ func writeInplace(ctx context.Context, name string, idx desync.Index, s desync.S
 	return desync.AssembleFile(ctx, name, idx, s, seeds, assembleOpt)
 }
 
-func readSeeds(dstFile string, seedsInfo []string, opts cmdStoreOptions, indexRegenSettings desync.IndexRegenerationSettings) ([]desync.Seed, error) {
+// readSeed loads the index of a seed. If the index is corrupted, it's regenerated
+// from srcFile or skipped if enabled in the options. The returned seed is nil if
+// it was skipped.
+func readSeed(ctx context.Context, dstFile, srcIndexFile, srcFile string, opt extractOptions, indexRegenSettings desync.IndexRegenerationSettings) (desync.Seed, error) {
+	srcIndex, err := readCaibxFile(srcIndexFile, opt.cmdStoreOptions)
+	var invalid desync.IndexInvalid
+	if errors.As(err, &invalid) {
+		switch {
+		case opt.skipInvalidSeeds:
+			desync.Log.Warn("Unable to read seed index, skipping the seed", "error", err)
+			return nil, nil
+		case opt.regenerateInvalidSeeds:
+			desync.Log.Warn("Unable to read seed index, regenerating it", "error", err)
+			srcIndex, _, err = desync.IndexFromFile(ctx, srcFile, opt.workers, indexRegenSettings.ChunkingSettings, desync.NewProgressBar("Chunking Seed "))
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return desync.NewFileSeed(dstFile, srcFile, srcIndex, indexRegenSettings)
+}
+
+func readSeeds(ctx context.Context, dstFile string, opt extractOptions, indexRegenSettings desync.IndexRegenerationSettings) ([]desync.Seed, error) {
 	var seeds []desync.Seed
-	for _, seedInfo := range seedsInfo {
+	for _, seedInfo := range opt.seeds {
 		var (
 			srcIndexFile string
 			srcFile      string
@@ -215,33 +247,30 @@ func readSeeds(dstFile string, seedsInfo []string, opts cmdStoreOptions, indexRe
 				return nil, fmt.Errorf("the provided seed argument %q seems to be malformed", seedInfo)
 			} else if len(seedArray) > 2 {
 				// In the future we might add the ability to specify some additional options for the seeds.
-				desync.Log.Warn("Seed options are reserved for future use", "seed", seedsInfo)
+				desync.Log.Warn("Seed options are reserved for future use", "seed", seedInfo)
 			}
 			srcIndexFile = seedArray[0]
 			srcFile = seedArray[1]
 		}
 
-		srcIndex, err := readCaibxFile(srcIndexFile, opts)
+		seed, err := readSeed(ctx, dstFile, srcIndexFile, srcFile, opt, indexRegenSettings)
 		if err != nil {
 			return nil, err
 		}
-
-		seed, err := desync.NewFileSeed(dstFile, srcFile, srcIndex, indexRegenSettings)
-		if err != nil {
-			return nil, err
+		if seed != nil {
+			seeds = append(seeds, seed)
 		}
-		seeds = append(seeds, seed)
 	}
 	return seeds, nil
 }
 
-func readSeedDirs(dstFile, dstIdxFile string, dirs []string, opts cmdStoreOptions, indexRegenSettings desync.IndexRegenerationSettings) ([]desync.Seed, error) {
+func readSeedDirs(ctx context.Context, dstFile, dstIdxFile string, opt extractOptions, indexRegenSettings desync.IndexRegenerationSettings) ([]desync.Seed, error) {
 	var seeds []desync.Seed
 	absIn, err := filepath.Abs(dstIdxFile)
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range dirs {
+	for _, dir := range opt.seedDirs {
 		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -266,15 +295,13 @@ func readSeedDirs(dstFile, dstIdxFile string, dirs []string, opts cmdStoreOption
 				return nil
 			}
 			// Read the index and add it to the list of seeds
-			srcIndex, err := readCaibxFile(path, opts)
+			seed, err := readSeed(ctx, dstFile, path, srcFile, opt, indexRegenSettings)
 			if err != nil {
 				return err
 			}
-			seed, err := desync.NewFileSeed(dstFile, srcFile, srcIndex, indexRegenSettings)
-			if err != nil {
-				return err
+			if seed != nil {
+				seeds = append(seeds, seed)
 			}
-			seeds = append(seeds, seed)
 			return nil
 		})
 		if err != nil {
