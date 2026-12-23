@@ -30,5 +30,5 @@ func (fs *LocalFS) createDeviceNode(r *os.Root, n NodeDevice) error {
 		return err
 	}
 	defer df.Close()
-	return unix.Mknodat(int(df.Fd()), path.Base(n.Name), FilemodeToStatMode(n.Mode)|0666, int(dev))
+	return unix.Mknodat(int(df.Fd()), path.Base(n.Name), fs.deviceMode(n), int(dev))
 }
