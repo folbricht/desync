@@ -214,10 +214,11 @@ func verifyDeviceNode(r *os.Root, n NodeDevice) error {
 }
 
 func (fs *LocalFS) CreateDevice(n NodeDevice) error {
-	r, err := fs.writeRoot()
+	r, name, err := fs.writeRootFor(n.Name)
 	if err != nil {
 		return err
 	}
+	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err

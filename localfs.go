@@ -36,6 +36,11 @@ type LocalFS struct {
 	wErr     error
 	rootReal string
 
+	// Set when the archive is just a single file, symlink or device, without
+	// a directory around it. That node is written to Root itself, so wroot and
+	// rootReal refer to the parent directory of Root in that case.
+	singleNode bool
+
 	// Directories whose metadata (owner, xattrs, permissions and timestamps)
 	// hasn't been applied yet because they may still be populated. Held in
 	// the order they were created, i.e. a directory is always preceded by its
@@ -77,20 +82,61 @@ var _ FilesystemFinalizer = &LocalFS{}
 // once; the result (or error) is cached for the lifetime of the LocalFS.
 func (fs *LocalFS) writeRoot() (*os.Root, error) {
 	fs.wonce.Do(func() {
-		if err := os.MkdirAll(fs.Root, 0777); err != nil {
-			fs.wErr = err
-			return
-		}
-		// Resolved real path of the root, used for the rare symlink/device
-		// xattr fallback that has no fd-based equivalent.
-		if real, err := filepath.EvalSymlinks(fs.Root); err == nil {
-			fs.rootReal = real
-		} else {
-			fs.rootReal = fs.Root
-		}
-		fs.wroot, fs.wErr = os.OpenRoot(fs.Root)
+		fs.openWriteRoot(fs.Root)
 	})
 	return fs.wroot, fs.wErr
+}
+
+// openWriteRoot creates dir if necessary and makes it the directory all write
+// operations are confined to. Only to be called through wonce.
+func (fs *LocalFS) openWriteRoot(dir string) {
+	if err := os.MkdirAll(dir, 0777); err != nil {
+		fs.wErr = err
+		return
+	}
+	// Resolved real path of the root, used for the rare symlink/device
+	// xattr fallback that has no fd-based equivalent.
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		fs.rootReal = real
+	} else {
+		fs.rootReal = dir
+	}
+	fs.wroot, fs.wErr = os.OpenRoot(dir)
+}
+
+// writeRootFor returns the handle to write the node called name with, and the
+// name of the node relative to that handle. They only differ from writeRoot()
+// and name for an archive that consists of a single file, symlink or device.
+// Such a node is called "." and takes the place of Root, which can only be done
+// from the parent directory.
+func (fs *LocalFS) writeRootFor(name string) (*os.Root, string, error) {
+	if name != "." {
+		// The handle isn't confined to Root after a single node, so nothing
+		// else can be allowed to use it.
+		if fs.singleNode {
+			return nil, "", InvalidFormat{Msg: fmt.Sprintf("entry %q is not in a directory", name)}
+		}
+		r, err := fs.writeRoot()
+		return r, name, err
+	}
+
+	// Has to be the first and only node, Root is a directory otherwise
+	first := false
+	fs.wonce.Do(func() {
+		first = true
+		fs.singleNode = true
+		// Absolute since the last element of a path like ".." isn't a name
+		var target string
+		if target, fs.wErr = filepath.Abs(fs.Root); fs.wErr != nil {
+			return
+		}
+		name = filepath.Base(target)
+		fs.openWriteRoot(filepath.Dir(target))
+	})
+	if !first {
+		return nil, "", InvalidFormat{Msg: "more than one root entry in archive"}
+	}
+	return fs.wroot, name, fs.wErr
 }
 
 // Close applies any outstanding directory metadata on a best-effort basis and
@@ -166,6 +212,9 @@ func (fs *LocalFS) applyDirMetadata(n NodeDirectory) error {
 }
 
 func (fs *LocalFS) CreateDir(n NodeDirectory) error {
+	if fs.singleNode {
+		return InvalidFormat{Msg: fmt.Sprintf("directory %q after the end of the archive", n.Name)}
+	}
 	r, err := fs.writeRoot()
 	if err != nil {
 		return err
@@ -214,16 +263,23 @@ func (fs *LocalFS) CreateDir(n NodeDirectory) error {
 }
 
 func (fs *LocalFS) CreateFile(n NodeFile) error {
-	r, err := fs.writeRoot()
+	r, name, err := fs.writeRootFor(n.Name)
 	if err != nil {
 		return err
 	}
+	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err
 	}
 
-	if err := r.RemoveAll(n.Name); err != nil && !os.IsNotExist(err) {
+	remove := r.RemoveAll
+	if fs.singleNode {
+		// This is the target given by the user. Don't delete everything in it
+		// should that be a directory.
+		remove = r.Remove
+	}
+	if err := remove(n.Name); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("%s: %w", n.Name, err)
 	}
 	f, err := r.OpenFile(n.Name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
@@ -246,10 +302,11 @@ func (fs *LocalFS) CreateFile(n NodeFile) error {
 }
 
 func (fs *LocalFS) CreateSymlink(n NodeSymlink) error {
-	r, err := fs.writeRoot()
+	r, name, err := fs.writeRootFor(n.Name)
 	if err != nil {
 		return err
 	}
+	n.Name = name
 
 	if err := fs.completeDirs(n.Name); err != nil {
 		return err
