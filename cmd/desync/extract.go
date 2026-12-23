@@ -221,7 +221,7 @@ func readSeed(ctx context.Context, dstFile, srcIndexFile, srcFile string, opt ex
 			return nil, nil
 		case opt.regenerateInvalidSeeds:
 			desync.Log.Warn("Unable to read seed index, regenerating it", "error", err)
-			srcIndex, _, err = desync.IndexFromFile(ctx, srcFile, opt.workers, indexRegenSettings.ChunkingSettings, desync.NewProgressBar("Chunking Seed "))
+			srcIndex, _, err = desync.IndexFromFile(ctx, srcFile, opt.cpuWorkers(), indexRegenSettings.ChunkingSettings, desync.NewProgressBar("Chunking Seed "))
 		}
 	}
 	if err != nil {
