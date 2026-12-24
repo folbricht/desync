@@ -96,7 +96,7 @@ desync verify-index image.raw.caibx /tmp/image.raw
 
 ## Cache and Store Management
 
-Verify a local cache. Errors will be reported to STDOUT, since `-r` is not given, nothing invalid will be removed.
+Verify a local cache. Errors will be reported to STDERR, since `-r` is not given, nothing invalid will be removed. The command exits with 1 if it finds an invalid chunk and doesn't remove it.
 
 ```text
 desync verify -s /some/local/store
