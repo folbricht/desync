@@ -30,7 +30,7 @@ func TestVerifyCommand(t *testing.T) {
 	require.NoError(t, err)
 
 	// Now run verify on the store. There should be an invalid one in there that should
-	// be reported by not removed (without -r).
+	// be reported by not removed (without -r), and the command should fail.
 	verifyCmd := newVerifyCommand(context.Background())
 	verifyCmd.SetArgs([]string{"-s", store})
 	b := new(bytes.Buffer)
@@ -38,8 +38,9 @@ func TestVerifyCommand(t *testing.T) {
 	t.Cleanup(func() { stderr = oldStderr })
 	stderr = b
 	_, err = verifyCmd.ExecuteC()
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "1 chunk(s) in store '"+store+"' are invalid")
 	require.Contains(t, b.String(), invalidChunkID)
+	require.FileExists(t, invalidChunkFile)
 
 	// Run the verify again, this time dropping the bad chunk(s)
 	verifyCmd = newVerifyCommand(context.Background())
@@ -53,6 +54,15 @@ func TestVerifyCommand(t *testing.T) {
 	// Confirm sure the bad chunk file is gone from the store
 	_, err = os.Stat(invalidChunkFile)
 	require.True(t, os.IsNotExist(err))
+
+	// Nothing to complain about anymore
+	verifyCmd = newVerifyCommand(context.Background())
+	verifyCmd.SetArgs([]string{"-s", store})
+	b = new(bytes.Buffer)
+	stderr = b
+	_, err = verifyCmd.ExecuteC()
+	require.NoError(t, err)
+	require.Empty(t, b.String())
 }
 
 // Without workers there's nothing to read the chunks the store feeds them, so
