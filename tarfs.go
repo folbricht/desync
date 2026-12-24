@@ -2,6 +2,7 @@ package desync
 
 import (
 	gnutar "archive/tar"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -202,6 +203,11 @@ func (fs *TarReader) Next() (f *File, err error) {
 	h, err := fs.r.Next()
 	if err != nil {
 		return nil, err
+	}
+
+	// A hard link has no content of its own and would become an empty file
+	if h.Typeflag == gnutar.TypeLink {
+		return nil, fmt.Errorf("'%s' is a hard link to '%s' which is not supported, dereference hard links in the tar input", h.Name, h.Linkname)
 	}
 
 	info := h.FileInfo()

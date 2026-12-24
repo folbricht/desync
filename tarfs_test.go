@@ -174,3 +174,51 @@ func TestTarXattrsRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// Entries of a tar archive that don't fit into the catar have to be an error,
+// rather than being left out or losing their content.
+func TestTarReaderUnsupportedInput(t *testing.T) {
+	dir := func(name string) *gnutar.Header {
+		return &gnutar.Header{Name: name, Typeflag: gnutar.TypeDir, Mode: 0755}
+	}
+	file := func(name string) *gnutar.Header {
+		return &gnutar.Header{Name: name, Typeflag: gnutar.TypeReg, Mode: 0644, Size: 4}
+	}
+	for name, test := range map[string]struct {
+		headers []*gnutar.Header
+		addRoot bool
+		err     string // empty if the input is valid
+	}{
+		"ordered":               {headers: []*gnutar.Header{dir("./"), dir("./a/"), file("./a/1"), file("./b")}},
+		"added root":            {headers: []*gnutar.Header{dir("a/"), file("a/1"), file("b")}, addRoot: true},
+		"single file":           {headers: []*gnutar.Header{file("a")}},
+		"missing root":          {headers: []*gnutar.Header{file("a"), file("b")}, err: "'b'"},
+		"missing parent":        {headers: []*gnutar.Header{dir("./"), file("./a/1"), file("./b")}, err: "'a/1'"},
+		"back to a directory":   {headers: []*gnutar.Header{dir("./"), dir("./a/"), dir("./b/"), file("./b/1"), file("./a/1")}, err: "'a/1'"},
+		"missing parent at end": {headers: []*gnutar.Header{dir("a/"), file("b/1")}, addRoot: true, err: "'b/1'"},
+		"hard link": {headers: []*gnutar.Header{
+			dir("./"), file("./a"), {Name: "./b", Linkname: "./a", Typeflag: gnutar.TypeLink, Mode: 0644},
+		}, err: "'./b' is a hard link to './a'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var in bytes.Buffer
+			tw := gnutar.NewWriter(&in)
+			for _, hdr := range test.headers {
+				require.NoError(t, tw.WriteHeader(hdr))
+				if hdr.Size > 0 {
+					_, err := tw.Write([]byte("data"))
+					require.NoError(t, err)
+				}
+			}
+			require.NoError(t, tw.Close())
+
+			var out bytes.Buffer
+			err := Tar(context.Background(), &out, NewTarReader(&in, TarReaderOptions{AddRoot: test.addRoot}))
+			if test.err == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.err)
+		})
+	}
+}
