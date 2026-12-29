@@ -9,12 +9,12 @@ import (
 )
 
 var Segmenters = map[string]SegmenterFunc{
-	"csv": readSegmensFromCSV,
+	"csv": readSegmentsFromCSV,
 }
 
 type SegmenterFunc func(io.Reader) ([]uint64, error)
 
-func readSegmensFromCSV(reader io.Reader) ([]uint64, error) {
+func readSegmentsFromCSV(reader io.Reader) ([]uint64, error) {
 	r := csv.NewReader(reader)
 	r.ReuseRecord = true
 
@@ -25,15 +25,15 @@ func readSegmensFromCSV(reader io.Reader) ([]uint64, error) {
 			return result, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("readSegmensFromCSV: %w", err)
+			return nil, fmt.Errorf("readSegmentsFromCSV: %w", err)
 		}
 
 		size, err := strconv.ParseUint(strValues[0], 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("readSegmensFromCSV: %w", err)
+			return nil, fmt.Errorf("readSegmentsFromCSV: %w", err)
 		}
 		if size == 0 || size > math.MaxInt64 {
-			return nil, fmt.Errorf("readSegmensFromCSV: invalid segment size '%v'", strValues[0])
+			return nil, fmt.Errorf("readSegmentsFromCSV: invalid segment size '%v'", strValues[0])
 		}
 		result = append(result, size)
 	}
