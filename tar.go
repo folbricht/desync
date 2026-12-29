@@ -29,8 +29,21 @@ const TarFeatureFlags uint64 = CaFormatWith32BitUIDs |
 func Tar(ctx context.Context, w io.Writer, fs FilesystemReader) error {
 	enc := NewFormatEncoder(w)
 	buf := &fsBufReader{fs, nil}
-	_, err := tar(ctx, enc, buf, nil)
-	return err
+	if _, err := tar(ctx, enc, buf, nil); err != nil {
+		return err
+	}
+
+	// The archive ends with the first entry that isn't below the root. Anything
+	// that follows would be missing from it.
+	f, err := buf.Next()
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return fmt.Errorf("unable to add '%s' to the archive: entries have to be in the order of the directory tree, following the entry of their parent directory", f.Path)
 }
 
 func tar(ctx context.Context, enc FormatEncoder, fs *fsBufReader, f *File) (n int64, err error) {
