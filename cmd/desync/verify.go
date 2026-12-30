@@ -22,7 +22,8 @@ func newVerifyCommand(ctx context.Context) *cobra.Command {
 		Use:   "verify",
 		Short: "Read chunks in a store and verify their integrity",
 		Long: `Reads all chunks in a local store and verifies their integrity. If -r is used,
-invalid chunks are deleted from the store.`,
+invalid chunks are deleted from the store. Fails if there are chunks left that
+are invalid or can't be read.`,
 		Example: `  desync verify -s /path/to/store
   desync verify -s /path/to/store -r`,
 		Args: cobra.NoArgs,

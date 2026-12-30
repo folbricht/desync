@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/folbricht/tempfile"
 )
@@ -104,9 +105,13 @@ func (s LocalStore) StoreChunk(chunk *Chunk) error {
 
 // Verify all chunks in the store. If repair is set true, bad chunks are deleted.
 // n determines the number of concurrent operations. w is used to write any messages
-// intended for the user, typically os.Stderr.
+// intended for the user, typically os.Stderr. Returns an error if there are chunks
+// left in the store that are invalid or can't be read.
 func (s LocalStore) Verify(ctx context.Context, n int, repair bool, w io.Writer) error {
-	var wg sync.WaitGroup
+	var (
+		wg  sync.WaitGroup
+		bad atomic.Int64
+	)
 	ids := make(chan ChunkID)
 
 	// Start the workers
@@ -125,9 +130,15 @@ func (s LocalStore) Verify(ctx context.Context, n int, repair bool, w io.Writer)
 							msg = msg + ": removed"
 						}
 					}
+					if err != nil && !s.gone(id) {
+						bad.Add(1)
+					}
 					fmt.Fprintln(w, msg)
 				case nil:
 				default: // unexpected, print the error and carry on
+					if !s.gone(id) {
+						bad.Add(1)
+					}
 					fmt.Fprintln(w, err)
 				}
 			}
@@ -162,7 +173,13 @@ func (s LocalStore) Verify(ctx context.Context, n int, repair bool, w io.Writer)
 	})
 	close(ids)
 	wg.Wait()
-	return err
+	if err != nil {
+		return err
+	}
+	if n := bad.Load(); n > 0 {
+		return fmt.Errorf("%d chunk(s) in store '%s' are invalid or can't be read", n, s)
+	}
+	return nil
 }
 
 // Prune removes any chunks from the store that are not contained in a list
@@ -217,6 +234,12 @@ func (s LocalStore) HasChunk(id ChunkID) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// gone returns true if the chunk is confirmed to no longer be in the store
+func (s LocalStore) gone(id ChunkID) bool {
+	has, err := s.HasChunk(id)
+	return err == nil && !has
 }
 
 func (s LocalStore) String() string {

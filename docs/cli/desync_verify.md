@@ -5,7 +5,8 @@ Read chunks in a store and verify their integrity
 ### Synopsis
 
 Reads all chunks in a local store and verifies their integrity. If -r is used,
-invalid chunks are deleted from the store.
+invalid chunks are deleted from the store. Fails if there are chunks left that
+are invalid or can't be read.
 
 ```
 desync verify [flags]
