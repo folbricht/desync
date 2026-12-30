@@ -189,3 +189,33 @@ func TestLocalStoreKeyMismatch(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorAs(t, err, &ChunkMissing{})
 }
+
+// walkContext runs a function each time Verify is about to feed a file to its workers
+type walkContext struct {
+	context.Context
+	onFile func()
+}
+
+func (c walkContext) Done() <-chan struct{} {
+	c.onFile()
+	return c.Context.Done()
+}
+
+// A chunk that something else deletes while Verify runs is not a bad chunk.
+func TestLocalStoreVerifyChunkDeleted(t *testing.T) {
+	s, err := NewLocalStore(t.TempDir(), StoreOptions{})
+	require.NoError(t, err)
+	chunk := NewChunk([]byte("some data"))
+	require.NoError(t, s.StoreChunk(chunk))
+	_, name := s.nameFromID(chunk.ID())
+
+	files := 0
+	ctx := walkContext{context.Background(), func() {
+		files++
+		if files == 3 { // after the base and the chunk's directory
+			require.NoError(t, os.Remove(name))
+		}
+	}}
+	require.NoError(t, s.Verify(ctx, 1, false, io.Discard))
+	require.NoFileExists(t, name)
+}

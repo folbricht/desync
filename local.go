@@ -130,13 +130,15 @@ func (s LocalStore) Verify(ctx context.Context, n int, repair bool, w io.Writer)
 							msg = msg + ": removed"
 						}
 					}
-					if err != nil { // still in the store
+					if err != nil && !s.gone(id) {
 						bad.Add(1)
 					}
 					fmt.Fprintln(w, msg)
 				case nil:
 				default: // unexpected, print the error and carry on
-					bad.Add(1)
+					if !s.gone(id) {
+						bad.Add(1)
+					}
 					fmt.Fprintln(w, err)
 				}
 			}
@@ -232,6 +234,12 @@ func (s LocalStore) HasChunk(id ChunkID) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// gone returns true if the chunk is confirmed to no longer be in the store
+func (s LocalStore) gone(id ChunkID) bool {
+	has, err := s.HasChunk(id)
+	return err == nil && !has
 }
 
 func (s LocalStore) String() string {
