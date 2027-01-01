@@ -92,6 +92,11 @@ type StoreOptions struct {
 	// Timeout for waiting for objects to be retrieved. Infinite if negative. Default: 1 minute
 	Timeout time.Duration `json:"timeout,omitempty"`
 
+	// Cancel a chunk read that receives no data for this long, including while
+	// waiting for the response. Unlike Timeout, it doesn't limit how long a slow
+	// transfer may take. Disabled if zero or negative. Applies to S3 stores.
+	IdleTimeout time.Duration `json:"idle-timeout,omitempty"`
+
 	// Number of times object retrieval should be attempted on error. Useful when dealing
 	// with unreliable connections.
 	ErrorRetry int `json:"error-retry,omitempty"`
